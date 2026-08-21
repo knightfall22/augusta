@@ -59,7 +59,7 @@ func TestLeaderLeaseShutdownAndNewLeader(t *testing.T) {
 func TestAddTaskToScheduler(t *testing.T) {
 	defer leaktest.CheckTimeout(t, 100*time.Millisecond)()
 
-	scheduler := NewScheduler(SchedulerOptions{
+	scheduler, _ := NewScheduler(SchedulerOptions{
 		StorageEngine: inMemoryStorage.NewInMemStorage(),
 		LeaseStorage:  inMemoryStorage.NewInMemStorage(),
 	})

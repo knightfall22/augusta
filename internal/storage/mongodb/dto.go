@@ -4,25 +4,27 @@ import (
 	"time"
 
 	"github.com/knightfall22/augusta/internal/domain"
+	"go.opentelemetry.io/otel/propagation"
 )
 
 type tasks struct {
-	ID                string        `bson:"_id"`
-	Name              string        `bson:"name"`
-	TaskType          string        `bson:"task_type"`
-	Command           []byte        `bson:"command"`
-	Disabled          bool          `bson:"disabled"`
-	CurrentRetries    int           `bson:"current_retries"`
-	Reoccurrence      int           `bson:"reoccurrence"`
-	Retries           int           `bson:"retries"`
-	Epsilon           string        `bson:"epsilon"`
-	LastSuccess       time.Time     `bson:"last_success"`
-	LastError         time.Time     `bson:"last_error"`
-	Schedule          string        `bson:"schedule"`
-	VisibilityTimeout time.Time     `bson:"visibility_timeout"`
-	Status            domain.Status `bson:"status"`
-	NextRunAt         time.Time     `bson:"next_run_at"`
-	LastRunAt         time.Time     `bson:"last_run_at"`
+	ID                string                 `bson:"_id"`
+	Name              string                 `bson:"name"`
+	TaskType          string                 `bson:"task_type"`
+	Command           []byte                 `bson:"command"`
+	Disabled          bool                   `bson:"disabled"`
+	CurrentRetries    int                    `bson:"current_retries"`
+	Reoccurrence      int                    `bson:"reoccurrence"`
+	Retries           int                    `bson:"retries"`
+	Epsilon           string                 `bson:"epsilon"`
+	LastSuccess       time.Time              `bson:"last_success"`
+	LastError         time.Time              `bson:"last_error"`
+	Schedule          string                 `bson:"schedule"`
+	VisibilityTimeout time.Time              `bson:"visibility_timeout"`
+	Status            domain.Status          `bson:"status"`
+	NextRunAt         time.Time              `bson:"next_run_at"`
+	LastRunAt         time.Time              `bson:"last_run_at"`
+	TraceMetadata     propagation.MapCarrier `bson:"trace_metadata"`
 }
 
 func (t *tasks) toDomain() *domain.Task {
@@ -42,6 +44,7 @@ func (t *tasks) toDomain() *domain.Task {
 		NextRunAt:      t.NextRunAt,
 		LastRunAt:      t.LastRunAt,
 		Status:         t.Status,
+		TraceMetadata:  t.TraceMetadata,
 	}
 }
 
@@ -61,6 +64,7 @@ func (t *tasks) fromDomain(task *domain.Task) {
 	t.LastRunAt = task.LastRunAt
 	t.Status = task.Status
 	t.Reoccurrence = task.Reoccurrence
+	t.TraceMetadata = task.TraceMetadata
 }
 
 type leaseModel struct {

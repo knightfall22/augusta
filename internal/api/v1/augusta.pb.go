@@ -84,8 +84,12 @@ type Task struct {
 	NextRunAt      int64                  `protobuf:"varint,13,opt,name=next_run_at,json=nextRunAt,proto3" json:"next_run_at,omitempty"`
 	LastRunAt      int64                  `protobuf:"varint,14,opt,name=last_run_at,json=lastRunAt,proto3" json:"last_run_at,omitempty"`
 	Reoccurrence   int64                  `protobuf:"varint,15,opt,name=reoccurrence,proto3" json:"reoccurrence,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// Todo: This might have to change if I get around to implementing multiple linked traces
+	TraceMetadata       map[string]string `protobuf:"bytes,16,rep,name=trace_metadata,json=traceMetadata,proto3" json:"trace_metadata,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	ParentTraceMetadata map[string]string `protobuf:"bytes,17,rep,name=parent_trace_metadata,json=parentTraceMetadata,proto3" json:"parent_trace_metadata,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	DispatchTime        int64             `protobuf:"varint,18,opt,name=dispatch_time,json=dispatchTime,proto3" json:"dispatch_time,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *Task) Reset() {
@@ -219,6 +223,27 @@ func (x *Task) GetLastRunAt() int64 {
 func (x *Task) GetReoccurrence() int64 {
 	if x != nil {
 		return x.Reoccurrence
+	}
+	return 0
+}
+
+func (x *Task) GetTraceMetadata() map[string]string {
+	if x != nil {
+		return x.TraceMetadata
+	}
+	return nil
+}
+
+func (x *Task) GetParentTraceMetadata() map[string]string {
+	if x != nil {
+		return x.ParentTraceMetadata
+	}
+	return nil
+}
+
+func (x *Task) GetDispatchTime() int64 {
+	if x != nil {
+		return x.DispatchTime
 	}
 	return 0
 }
@@ -377,6 +402,9 @@ type TaskResult struct {
 	Status        Status                 `protobuf:"varint,2,opt,name=status,proto3,enum=augusta.v1.Status" json:"status,omitempty"`
 	ErrorMessage  string                 `protobuf:"bytes,3,opt,name=error_message,json=errorMessage,proto3" json:"error_message,omitempty"`
 	WorkerId      string                 `protobuf:"bytes,4,opt,name=worker_id,json=workerId,proto3" json:"worker_id,omitempty"`
+	TraceMetadata map[string]string      `protobuf:"bytes,5,rep,name=trace_metadata,json=traceMetadata,proto3" json:"trace_metadata,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	DispatchTime  int64                  `protobuf:"varint,6,opt,name=dispatch_time,json=dispatchTime,proto3" json:"dispatch_time,omitempty"`
+	ExecutionLag  float64                `protobuf:"fixed64,19,opt,name=execution_lag,json=executionLag,proto3" json:"execution_lag,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -439,10 +467,32 @@ func (x *TaskResult) GetWorkerId() string {
 	return ""
 }
 
+func (x *TaskResult) GetTraceMetadata() map[string]string {
+	if x != nil {
+		return x.TraceMetadata
+	}
+	return nil
+}
+
+func (x *TaskResult) GetDispatchTime() int64 {
+	if x != nil {
+		return x.DispatchTime
+	}
+	return 0
+}
+
+func (x *TaskResult) GetExecutionLag() float64 {
+	if x != nil {
+		return x.ExecutionLag
+	}
+	return 0
+}
+
 type TaskResultBatch struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Results       []*TaskResult          `protobuf:"bytes,1,rep,name=results,proto3" json:"results,omitempty"`
 	WorkerId      string                 `protobuf:"bytes,2,opt,name=worker_id,json=workerId,proto3" json:"worker_id,omitempty"`
+	TraceMetadata map[string]string      `protobuf:"bytes,5,rep,name=trace_metadata,json=traceMetadata,proto3" json:"trace_metadata,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -489,6 +539,13 @@ func (x *TaskResultBatch) GetWorkerId() string {
 		return x.WorkerId
 	}
 	return ""
+}
+
+func (x *TaskResultBatch) GetTraceMetadata() map[string]string {
+	if x != nil {
+		return x.TraceMetadata
+	}
+	return nil
 }
 
 type ClientMessage struct {
@@ -728,7 +785,7 @@ var File_internal_api_v1_augusta_proto protoreflect.FileDescriptor
 const file_internal_api_v1_augusta_proto_rawDesc = "" +
 	"\n" +
 	"\x1dinternal/api/v1/augusta.proto\x12\n" +
-	"augusta.v1\"\xb4\x03\n" +
+	"augusta.v1\"\x8e\x06\n" +
 	"\x04Task\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1b\n" +
@@ -746,7 +803,16 @@ const file_internal_api_v1_augusta_proto_rawDesc = "" +
 	"\x06status\x18\f \x01(\tR\x06status\x12\x1e\n" +
 	"\vnext_run_at\x18\r \x01(\x03R\tnextRunAt\x12\x1e\n" +
 	"\vlast_run_at\x18\x0e \x01(\x03R\tlastRunAt\x12\"\n" +
-	"\freoccurrence\x18\x0f \x01(\x03R\freoccurrence\"T\n" +
+	"\freoccurrence\x18\x0f \x01(\x03R\freoccurrence\x12J\n" +
+	"\x0etrace_metadata\x18\x10 \x03(\v2#.augusta.v1.Task.TraceMetadataEntryR\rtraceMetadata\x12]\n" +
+	"\x15parent_trace_metadata\x18\x11 \x03(\v2).augusta.v1.Task.ParentTraceMetadataEntryR\x13parentTraceMetadata\x12#\n" +
+	"\rdispatch_time\x18\x12 \x01(\x03R\fdispatchTime\x1a@\n" +
+	"\x12TraceMetadataEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1aF\n" +
+	"\x18ParentTraceMetadataEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"T\n" +
 	"\x0eRegisterWorker\x12\x1b\n" +
 	"\tworker_id\x18\x01 \x01(\tR\bworkerId\x12%\n" +
 	"\x0esupported_tags\x18\x02 \x03(\tR\rsupportedTags\"3\n" +
@@ -754,16 +820,26 @@ const file_internal_api_v1_augusta_proto_rawDesc = "" +
 	"\x05tasks\x18\x01 \x03(\v2\x10.augusta.v1.TaskR\x05tasks\"T\n" +
 	"\rTaskHeartbeat\x12\x1b\n" +
 	"\tworker_id\x18\x01 \x01(\tR\bworkerId\x12&\n" +
-	"\x0factive_task_ids\x18\x02 \x03(\tR\ractiveTaskIds\"\x93\x01\n" +
+	"\x0factive_task_ids\x18\x02 \x03(\tR\ractiveTaskIds\"\xf1\x02\n" +
 	"\n" +
 	"TaskResult\x12\x17\n" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12*\n" +
 	"\x06status\x18\x02 \x01(\x0e2\x12.augusta.v1.StatusR\x06status\x12#\n" +
 	"\rerror_message\x18\x03 \x01(\tR\ferrorMessage\x12\x1b\n" +
-	"\tworker_id\x18\x04 \x01(\tR\bworkerId\"`\n" +
+	"\tworker_id\x18\x04 \x01(\tR\bworkerId\x12P\n" +
+	"\x0etrace_metadata\x18\x05 \x03(\v2).augusta.v1.TaskResult.TraceMetadataEntryR\rtraceMetadata\x12#\n" +
+	"\rdispatch_time\x18\x06 \x01(\x03R\fdispatchTime\x12#\n" +
+	"\rexecution_lag\x18\x13 \x01(\x01R\fexecutionLag\x1a@\n" +
+	"\x12TraceMetadataEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xf9\x01\n" +
 	"\x0fTaskResultBatch\x120\n" +
 	"\aresults\x18\x01 \x03(\v2\x16.augusta.v1.TaskResultR\aresults\x12\x1b\n" +
-	"\tworker_id\x18\x02 \x01(\tR\bworkerId\"\x9e\x02\n" +
+	"\tworker_id\x18\x02 \x01(\tR\bworkerId\x12U\n" +
+	"\x0etrace_metadata\x18\x05 \x03(\v2..augusta.v1.TaskResultBatch.TraceMetadataEntryR\rtraceMetadata\x1a@\n" +
+	"\x12TraceMetadataEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x9e\x02\n" +
 	"\rClientMessage\x128\n" +
 	"\bregister\x18\x01 \x01(\v2\x1a.augusta.v1.RegisterWorkerH\x00R\bregister\x12B\n" +
 	"\x0etask_heartbeat\x18\x02 \x01(\v2\x19.augusta.v1.TaskHeartbeatH\x00R\rtaskHeartbeat\x129\n" +
@@ -795,7 +871,7 @@ func file_internal_api_v1_augusta_proto_rawDescGZIP() []byte {
 }
 
 var file_internal_api_v1_augusta_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_internal_api_v1_augusta_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
+var file_internal_api_v1_augusta_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
 var file_internal_api_v1_augusta_proto_goTypes = []any{
 	(Status)(0),             // 0: augusta.v1.Status
 	(*Task)(nil),            // 1: augusta.v1.Task
@@ -807,24 +883,32 @@ var file_internal_api_v1_augusta_proto_goTypes = []any{
 	(*ClientMessage)(nil),   // 7: augusta.v1.ClientMessage
 	(*RegisterAck)(nil),     // 8: augusta.v1.RegisterAck
 	(*ServerMessage)(nil),   // 9: augusta.v1.ServerMessage
+	nil,                     // 10: augusta.v1.Task.TraceMetadataEntry
+	nil,                     // 11: augusta.v1.Task.ParentTraceMetadataEntry
+	nil,                     // 12: augusta.v1.TaskResult.TraceMetadataEntry
+	nil,                     // 13: augusta.v1.TaskResultBatch.TraceMetadataEntry
 }
 var file_internal_api_v1_augusta_proto_depIdxs = []int32{
-	1,  // 0: augusta.v1.TaskBatch.tasks:type_name -> augusta.v1.Task
-	0,  // 1: augusta.v1.TaskResult.status:type_name -> augusta.v1.Status
-	5,  // 2: augusta.v1.TaskResultBatch.results:type_name -> augusta.v1.TaskResult
-	2,  // 3: augusta.v1.ClientMessage.register:type_name -> augusta.v1.RegisterWorker
-	4,  // 4: augusta.v1.ClientMessage.task_heartbeat:type_name -> augusta.v1.TaskHeartbeat
-	5,  // 5: augusta.v1.ClientMessage.task_result:type_name -> augusta.v1.TaskResult
-	6,  // 6: augusta.v1.ClientMessage.task_result_batch:type_name -> augusta.v1.TaskResultBatch
-	8,  // 7: augusta.v1.ServerMessage.ack:type_name -> augusta.v1.RegisterAck
-	3,  // 8: augusta.v1.ServerMessage.tasks:type_name -> augusta.v1.TaskBatch
-	7,  // 9: augusta.v1.SchedulerService.ConnectSession:input_type -> augusta.v1.ClientMessage
-	9,  // 10: augusta.v1.SchedulerService.ConnectSession:output_type -> augusta.v1.ServerMessage
-	10, // [10:11] is the sub-list for method output_type
-	9,  // [9:10] is the sub-list for method input_type
-	9,  // [9:9] is the sub-list for extension type_name
-	9,  // [9:9] is the sub-list for extension extendee
-	0,  // [0:9] is the sub-list for field type_name
+	10, // 0: augusta.v1.Task.trace_metadata:type_name -> augusta.v1.Task.TraceMetadataEntry
+	11, // 1: augusta.v1.Task.parent_trace_metadata:type_name -> augusta.v1.Task.ParentTraceMetadataEntry
+	1,  // 2: augusta.v1.TaskBatch.tasks:type_name -> augusta.v1.Task
+	0,  // 3: augusta.v1.TaskResult.status:type_name -> augusta.v1.Status
+	12, // 4: augusta.v1.TaskResult.trace_metadata:type_name -> augusta.v1.TaskResult.TraceMetadataEntry
+	5,  // 5: augusta.v1.TaskResultBatch.results:type_name -> augusta.v1.TaskResult
+	13, // 6: augusta.v1.TaskResultBatch.trace_metadata:type_name -> augusta.v1.TaskResultBatch.TraceMetadataEntry
+	2,  // 7: augusta.v1.ClientMessage.register:type_name -> augusta.v1.RegisterWorker
+	4,  // 8: augusta.v1.ClientMessage.task_heartbeat:type_name -> augusta.v1.TaskHeartbeat
+	5,  // 9: augusta.v1.ClientMessage.task_result:type_name -> augusta.v1.TaskResult
+	6,  // 10: augusta.v1.ClientMessage.task_result_batch:type_name -> augusta.v1.TaskResultBatch
+	8,  // 11: augusta.v1.ServerMessage.ack:type_name -> augusta.v1.RegisterAck
+	3,  // 12: augusta.v1.ServerMessage.tasks:type_name -> augusta.v1.TaskBatch
+	7,  // 13: augusta.v1.SchedulerService.ConnectSession:input_type -> augusta.v1.ClientMessage
+	9,  // 14: augusta.v1.SchedulerService.ConnectSession:output_type -> augusta.v1.ServerMessage
+	14, // [14:15] is the sub-list for method output_type
+	13, // [13:14] is the sub-list for method input_type
+	13, // [13:13] is the sub-list for extension type_name
+	13, // [13:13] is the sub-list for extension extendee
+	0,  // [0:13] is the sub-list for field type_name
 }
 
 func init() { file_internal_api_v1_augusta_proto_init() }
@@ -848,7 +932,7 @@ func file_internal_api_v1_augusta_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_internal_api_v1_augusta_proto_rawDesc), len(file_internal_api_v1_augusta_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   9,
+			NumMessages:   13,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

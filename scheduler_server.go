@@ -7,6 +7,15 @@ import (
 	"log"
 	"net/http"
 
+	"go.opentelemetry.io/contrib/bridges/otellogrus"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	otelcodes "go.opentelemetry.io/otel/codes"
+	logOtel "go.opentelemetry.io/otel/log"
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/knightfall22/augusta/internal/domain"
 	"github.com/knightfall22/augusta/utils"
 	"github.com/sirupsen/logrus"
@@ -20,6 +29,8 @@ type SchedulerServer struct {
 	srv *http.Server
 
 	logger *logrus.Logger
+
+	tracer trace.Tracer
 }
 
 func (s *SchedulerServer) initRouter() error {
@@ -35,30 +46,44 @@ func (s *SchedulerServer) initRouter() error {
 	return nil
 }
 
-func NewSchedulerServer(address string, scheduler *Scheduler, logger *logrus.Logger) *SchedulerServer {
-	if logger == nil {
-		logger = logrus.New()
-		logger.SetFormatter(logrus.StandardLogger().Formatter)
+func NewSchedulerServer(address string,
+	scheduler *Scheduler,
+	lp logOtel.LoggerProvider,
+	tp trace.TracerProvider,
+	mp metric.MeterProvider) *SchedulerServer {
+	var t trace.Tracer
+	if tp != nil {
+		t = tp.Tracer("github.com/knightfall22/augusta/server")
+	} else {
+		t = otel.Tracer("github.com/knightfall22/augusta/server")
 	}
+
+	logger := logrus.New()
+	hook := otellogrus.NewHook(
+		"github.com/knightfall22/augusta/server",
+		otellogrus.WithLoggerProvider(lp),
+	)
+	logger.AddHook(hook)
+	logger.SetFormatter(logrus.StandardLogger().Formatter)
 
 	return &SchedulerServer{
 		Address:   address,
 		Scheduler: scheduler,
 		logger:    logger,
+		tracer:    t,
 	}
 }
 
 func (s *SchedulerServer) Start() error {
-
-	if err := s.Scheduler.Start(); err != nil {
-		return err
-	}
-
 	s.initRouter()
-
 	s.srv = &http.Server{
 		Addr:    s.Address,
-		Handler: s.Router,
+		Handler: otelhttp.NewHandler(s.Router, "augusta-scheduler-server"),
+	}
+
+	//Todo: Instrument Scheduler
+	if err := s.Scheduler.Start(); err != nil {
+		return err
 	}
 
 	go func() {
@@ -72,15 +97,24 @@ func (s *SchedulerServer) Start() error {
 }
 
 func (s *SchedulerServer) GetTasks(w http.ResponseWriter, r *http.Request) {
-	logger := s.logger.WithContext(r.Context()).WithField("method", "GetTasks")
+	ctx, span := s.tracer.Start(r.Context(), "scheduler_server.get_tasks")
+	defer span.End()
+
+	logger := s.logger.WithContext(ctx).WithField("method", "GetTasks")
 
 	w.Header().Set("Content-Type", "application/json")
 
 	status := r.URL.Query().Get("status")
 	limit, offset := utils.ParsePagination(r)
 
-	tasks, err := s.Scheduler.GetAllTasks(r.Context(), status, limit, offset)
+	tasks, err := s.Scheduler.GetAllTasks(ctx, status, limit, offset)
 	if err != nil {
+		span.SetStatus(otelcodes.Error, err.Error())
+		span.SetAttributes(
+			attribute.Int("status.code", http.StatusInternalServerError),
+			attribute.String("error.message", err.Error()),
+		)
+
 		logger.Error(err)
 		w.WriteHeader(http.StatusInternalServerError)
 		response := domain.APIResponse{
@@ -93,6 +127,11 @@ func (s *SchedulerServer) GetTasks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	span.SetAttributes(
+		attribute.Int64("tasks.count", tasks.TotalCount),
+		attribute.Bool("tasks.has_next_page", tasks.HasNextPage),
+	)
+
 	w.WriteHeader(http.StatusOK)
 	response := domain.APIResponse{
 		Status:  "ok",
@@ -104,7 +143,10 @@ func (s *SchedulerServer) GetTasks(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *SchedulerServer) AddTask(w http.ResponseWriter, r *http.Request) {
-	logger := s.logger.WithContext(r.Context()).WithField("method", "AddTask")
+	ctx, span := s.tracer.Start(r.Context(), "scheduler_server.add_task")
+	defer span.End()
+
+	logger := s.logger.WithContext(ctx).WithField("method", "AddTask")
 	d := json.NewDecoder(r.Body)
 	d.DisallowUnknownFields()
 
@@ -112,6 +154,13 @@ func (s *SchedulerServer) AddTask(w http.ResponseWriter, r *http.Request) {
 	var task *domain.AddTask
 	if err := d.Decode(&task); err != nil {
 		logger.Error(err)
+
+		span.SetStatus(otelcodes.Error, err.Error())
+		span.SetAttributes(
+			attribute.Int("status.code", http.StatusInternalServerError),
+			attribute.String("error.message", err.Error()),
+		)
+
 		w.WriteHeader(http.StatusInternalServerError)
 		response := domain.APIResponse{
 			Status:  "error",
@@ -125,6 +174,13 @@ func (s *SchedulerServer) AddTask(w http.ResponseWriter, r *http.Request) {
 
 	if err := task.Validate(); err != nil {
 		logger.Error(err)
+
+		span.SetStatus(otelcodes.Error, err.Error())
+		span.SetAttributes(
+			attribute.Int("status.code", http.StatusBadRequest),
+			attribute.String("error.message", err.Error()),
+		)
+
 		w.WriteHeader(http.StatusBadRequest)
 		response := domain.APIResponse{
 			Status:  "error",
@@ -136,8 +192,15 @@ func (s *SchedulerServer) AddTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.Scheduler.AddTask(r.Context(), task); err != nil {
+	if err := s.Scheduler.AddTask(ctx, task); err != nil {
 		logger.Error(err)
+
+		span.SetStatus(otelcodes.Error, err.Error())
+		span.SetAttributes(
+			attribute.Int("status.code", http.StatusBadRequest),
+			attribute.String("error.message", err.Error()),
+		)
+
 		w.WriteHeader(http.StatusInternalServerError)
 		response := domain.APIResponse{
 			Status:  "error",
@@ -160,15 +223,24 @@ func (s *SchedulerServer) AddTask(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *SchedulerServer) GetTask(w http.ResponseWriter, r *http.Request) {
-	logger := s.logger.WithContext(r.Context()).WithField("method", "GetTask")
+	ctx, span := s.tracer.Start(r.Context(), "scheduler_server.get_task")
+	defer span.End()
+
+	logger := s.logger.WithContext(ctx).WithField("method", "GetTask")
 	taskID := r.PathValue("id")
 
 	w.Header().Set("Content-Type", "application/json")
-	task, err := s.Scheduler.GetTask(r.Context(), taskID)
+	task, err := s.Scheduler.GetTask(ctx, taskID)
 	if err != nil {
 		logger.Error(err)
 		var response domain.APIResponse
 		if err == utils.ErrNoTaskFound {
+			span.SetStatus(otelcodes.Error, err.Error())
+			span.SetAttributes(
+				attribute.Int("status.code", http.StatusNotFound),
+				attribute.String("error.message", err.Error()),
+			)
+
 			w.WriteHeader(http.StatusNotFound)
 			response = domain.APIResponse{
 				Status:  "error",
@@ -179,6 +251,12 @@ func (s *SchedulerServer) GetTask(w http.ResponseWriter, r *http.Request) {
 			json.NewEncoder(w).Encode(response)
 			return
 		} else {
+			span.SetStatus(otelcodes.Error, err.Error())
+			span.SetAttributes(
+				attribute.Int("status.code", http.StatusInternalServerError),
+				attribute.String("error.message", err.Error()),
+			)
+
 			w.WriteHeader(http.StatusInternalServerError)
 			response := domain.APIResponse{
 				Status:  "error",
@@ -236,11 +314,20 @@ func (s *SchedulerServer) GetTaskStats(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *SchedulerServer) DisableTask(w http.ResponseWriter, r *http.Request) {
-	logger := s.logger.WithContext(r.Context()).WithField("method", "DeleteTask")
+	ctx, span := s.tracer.Start(r.Context(), "scheduler_server.disable_task")
+	defer span.End()
+
+	logger := s.logger.WithContext(ctx).WithField("method", "DeleteTask")
 	taskID := r.PathValue("id")
 
 	w.Header().Set("Content-Type", "application/json")
-	if err := s.Scheduler.DisableTask(r.Context(), taskID); err != nil {
+	if err := s.Scheduler.DisableTask(ctx, taskID); err != nil {
+		span.SetStatus(otelcodes.Error, err.Error())
+		span.SetAttributes(
+			attribute.Int("status.code", http.StatusInternalServerError),
+			attribute.String("error.message", err.Error()),
+		)
+
 		logger.Error(err)
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -256,11 +343,20 @@ func (s *SchedulerServer) DisableTask(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *SchedulerServer) DeleteTask(w http.ResponseWriter, r *http.Request) {
-	logger := s.logger.WithContext(r.Context()).WithField("method", "DeleteTask")
+	ctx, span := s.tracer.Start(r.Context(), "scheduler_server.delete_task")
+	defer span.End()
+
+	logger := s.logger.WithContext(ctx).WithField("method", "DeleteTask")
 	taskID := r.PathValue("id")
 
 	w.Header().Set("Content-Type", "application/json")
-	if err := s.Scheduler.DeleteTask(r.Context(), taskID); err != nil {
+	if err := s.Scheduler.DeleteTask(ctx, taskID); err != nil {
+		span.SetStatus(otelcodes.Error, err.Error())
+		span.SetAttributes(
+			attribute.Int("status.code", http.StatusInternalServerError),
+			attribute.String("error.message", err.Error()),
+		)
+
 		logger.Error(err)
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -276,11 +372,20 @@ func (s *SchedulerServer) DeleteTask(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *SchedulerServer) EnableTask(w http.ResponseWriter, r *http.Request) {
-	logger := s.logger.WithContext(r.Context()).WithField("method", "EnableTask")
+	ctx, span := s.tracer.Start(r.Context(), "scheduler_server.enable_task")
+	defer span.End()
+
+	logger := s.logger.WithContext(ctx).WithField("method", "EnableTask")
 	taskID := r.PathValue("id")
 
 	w.Header().Set("Content-Type", "application/json")
-	if err := s.Scheduler.EnableTask(r.Context(), taskID); err != nil {
+	if err := s.Scheduler.EnableTask(ctx, taskID); err != nil {
+		span.SetStatus(otelcodes.Error, err.Error())
+		span.SetAttributes(
+			attribute.Int("status.code", http.StatusInternalServerError),
+			attribute.String("error.message", err.Error()),
+		)
+
 		logger.Error(err)
 		s.renderJSONError(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -298,6 +403,11 @@ func (s *SchedulerServer) EnableTask(w http.ResponseWriter, r *http.Request) {
 func (s *SchedulerServer) HTTPHealthCheck(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 
+	ctx, span := s.tracer.Start(r.Context(), "scheduler_server.http_health_check")
+	defer span.End()
+
+	logger := s.logger.WithContext(ctx).WithField("method", "HTTPHealthCheck")
+
 	if err := s.Scheduler.ctx.Err(); err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		response := domain.APIResponse{
@@ -307,6 +417,8 @@ func (s *SchedulerServer) HTTPHealthCheck(w http.ResponseWriter, r *http.Request
 			Data:    nil,
 		}
 		json.NewEncoder(w).Encode(response)
+
+		logger.Errorf("health check failed %v", err)
 		return
 	} else if err := s.Scheduler.StorageEngine.CheckConnection(r.Context()); err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
@@ -317,6 +429,8 @@ func (s *SchedulerServer) HTTPHealthCheck(w http.ResponseWriter, r *http.Request
 			Data:    nil,
 		}
 		json.NewEncoder(w).Encode(response)
+
+		logger.Errorf("health check failed %v", err)
 		return
 	}
 
@@ -334,10 +448,17 @@ func (s *SchedulerServer) HTTPHealthCheck(w http.ResponseWriter, r *http.Request
 // The Load Balancer uses this to route long-lived worker streams.
 // It returns 200 OK ONLY if this node holds the database lease.
 func (s *SchedulerServer) HTTPLeaderProbe(w http.ResponseWriter, r *http.Request) {
+
+	ctx, span := s.tracer.Start(r.Context(), "scheduler_server.http_leader_probe")
+	defer span.End()
+
+	logger := s.logger.WithContext(ctx).WithField("method", "HTTPLeaderProbe")
+
 	w.Header().Set("Content-Type", "application/json")
 
 	state := s.Scheduler.GetState()
 	if state == Leader {
+		logger.Infof("scheduler[%s] is the leader", s.Scheduler.ID)
 		w.WriteHeader(http.StatusOK)
 		response := domain.APIResponse{
 			Status:  "ok",
@@ -349,6 +470,7 @@ func (s *SchedulerServer) HTTPLeaderProbe(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	logger.Infof("scheduler[%s] is not the leader", s.Scheduler.ID)
 	w.WriteHeader(http.StatusServiceUnavailable)
 	response := domain.APIResponse{
 		Status:  "error",
@@ -360,11 +482,23 @@ func (s *SchedulerServer) HTTPLeaderProbe(w http.ResponseWriter, r *http.Request
 }
 
 func (s *SchedulerServer) Stop() error {
-	if err := s.Scheduler.Stop(); err != nil {
+	ctx, span := s.tracer.Start(context.Background(), "scheduler_server.stop")
+	defer span.End()
+
+	useLogger := s.logger.WithContext(ctx)
+
+	if err := s.srv.Shutdown(ctx); err != nil {
+		useLogger.Errorf("error closing server on %s", s.Address)
 		return err
 	}
 
-	return s.srv.Shutdown(context.Background())
+	if err := s.Scheduler.Stop(); err != nil {
+		useLogger.Errorf("error stopping scheduler[%s]", s.Scheduler.ID)
+		return err
+	}
+
+	useLogger.Infof("Stopped scheduler server on %s", s.Address)
+	return nil
 }
 
 func (s *SchedulerServer) renderJSONError(w http.ResponseWriter, message string, code int) {

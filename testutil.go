@@ -38,7 +38,7 @@ func NewTestHarness(t *testing.T, n int, opt testHarnessOptions) *TestHarness {
 	var se internal.StorageEngine
 	var le internal.LeaseStorage
 	if opt.StorageEngine == "mongodb" {
-		store, err := mongoStorage.NewMongoStore("augusta", opt.MongoURI)
+		store, err := mongoStorage.NewMongoStore("augusta", opt.MongoURI, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -53,12 +53,12 @@ func NewTestHarness(t *testing.T, n int, opt testHarnessOptions) *TestHarness {
 	logger := logrus.New()
 	logger.SetFormatter(&logrus.JSONFormatter{})
 	for id := range n {
-		schedulers[id] = NewScheduler(SchedulerOptions{
-			ID:                fmt.Sprintf("%d", id),
-			StorageEngine:     se,
-			LeaseStorage:      le,
-			LeaseDuration:     10,
-			Logger:            logger,
+		schedulers[id], _ = NewScheduler(SchedulerOptions{
+			ID:            fmt.Sprintf("%d", id),
+			StorageEngine: se,
+			LeaseStorage:  le,
+			LeaseDuration: 10,
+			// Logger:            logger,
 			GRPCPort:          50051 + id + 1,
 			DispatcherTimeout: opt.DispatcherTimeout,
 		})

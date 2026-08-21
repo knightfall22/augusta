@@ -16,6 +16,13 @@ import (
 	"github.com/knightfall22/augusta/utils"
 	"github.com/sirupsen/logrus"
 	"github.com/sosodev/duration"
+	"go.opentelemetry.io/contrib/bridges/otellogrus"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	logOtel "go.opentelemetry.io/otel/log"
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 )
 
@@ -85,6 +92,8 @@ type Scheduler struct {
 	// to make debugging cluster-wide leader transitions much easier.
 	Logger *logrus.Entry
 
+	meter metric.Meter
+
 	// grpcPort dictates which TCP port the gRPC server will bind to.
 	grpcPort int
 
@@ -114,6 +123,8 @@ type Scheduler struct {
 	// serving loop and the stateTransition loop). Used to ensure Stop() blocks
 	// until everything is cleanly terminated.
 	wg sync.WaitGroup
+
+	tracer trace.Tracer
 }
 
 // SchedulerOptions provides the configuration necessary to initialize a new
@@ -161,22 +172,20 @@ type SchedulerOptions struct {
 	// Injecting it allows the parent application to control log levels, JSON formatting,
 	// and centralized log aggregation hooks (e.g., sending fatal errors to Sentry).
 	// If left nil, it defaults to a standard Logrus instance.
-	Logger *logrus.Logger
+	Logger logOtel.LoggerProvider
+
+	TracerProvider trace.TracerProvider
+
+	MeterProvider metric.MeterProvider
 }
 
 // NewScheduler creates a new Scheduler instance
-func NewScheduler(opts SchedulerOptions) *Scheduler {
+func NewScheduler(opts SchedulerOptions) (*Scheduler, error) {
 	if opts.ID == "" {
 		opts.ID = uuid.New().String()
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-
-	if opts.Logger == nil {
-		opts.Logger = logrus.New()
-		opts.Logger.SetFormatter(logrus.StandardLogger().Formatter)
-	}
-	logger := opts.Logger.WithContext(ctx).WithField("scheduler", opts.ID)
 
 	if opts.DispatcherTimeout == 0 {
 		opts.DispatcherTimeout = 5
@@ -191,31 +200,69 @@ func NewScheduler(opts SchedulerOptions) *Scheduler {
 		opts.FaultyWorkerTimeout = 10 * time.Second
 	}
 
+	var t trace.Tracer
+	if opts.TracerProvider != nil {
+		t = opts.TracerProvider.Tracer("github.com/knightfall22/augusta/scheduler")
+	} else {
+		t = otel.Tracer("github.com/knightfall22/augusta/scheduler")
+	}
+
+	logger := logrus.New()
+	if opts.Logger == nil {
+		hook := otellogrus.NewHook(
+			"github.com/knightfall22/augusta/scheduler",
+		)
+		logger.AddHook(hook)
+	} else {
+		hook := otellogrus.NewHook(
+			"github.com/knightfall22/augusta/scheduler",
+			otellogrus.WithLoggerProvider(opts.Logger),
+		)
+		logger.AddHook(hook)
+	}
+	logger.SetFormatter(logrus.StandardLogger().Formatter)
+
+	var mp metric.Meter
+	if opts.MeterProvider != nil {
+		mp = opts.MeterProvider.Meter("github.com/knightfall22/augusta/scheduler")
+	}
+
+	schedulerLogger := logger.WithContext(ctx).WithField("scheduler", opts.ID)
+
 	scheduler := &Scheduler{
 		ID:            opts.ID,
 		ctx:           ctx,
 		cancel:        cancel,
 		StorageEngine: opts.StorageEngine,
-		Logger:        logger,
+		Logger:        schedulerLogger,
 		grpcPort:      opts.GRPCPort,
+		tracer:        t,
+		meter:         mp,
 	}
 
-	dispatch := NewDispatcher(DispatcherOption{
+	dispatch, err := NewDispatcher(DispatcherOption{
 		Store:               opts.StorageEngine,
 		Timeout:             opts.DispatcherTimeout,
-		Logger:              logger,
+		Logger:              schedulerLogger,
 		Wg:                  &scheduler.wg,
 		FaultyWorkerTimeout: opts.FaultyWorkerTimeout,
+		Tracer:              t,
+		Meter:               mp,
 	})
+
+	if err != nil {
+		return nil, err
+	}
 	scheduler.Dispatcher = dispatch
 
-	elector := NewElector(opts.ID, opts.LeaseStorage, opts.LeaseDuration, logger, &scheduler.wg)
+	elector := NewElector(opts.ID, opts.LeaseStorage, opts.LeaseDuration, schedulerLogger, &scheduler.wg)
 	scheduler.Elector = elector
 
 	scheduler.grpcServer = grpc.NewServer()
 	pb.RegisterSchedulerServiceServer(scheduler.grpcServer, dispatch)
+	schedulerLogger.Infof("Starting Scheduler: %s", opts.ID)
 
-	return scheduler
+	return scheduler, nil
 }
 
 func (s *Scheduler) Start() error {
@@ -305,6 +352,9 @@ func (s *Scheduler) GetState() state {
 // AddTask adds a task to the storage engine.
 // All schedulers regardless of role are able to add tasks
 func (s *Scheduler) AddTask(ctx context.Context, addedTask *domain.AddTask) error {
+	ctx, span := s.tracer.Start(ctx, "scheduler.add_task")
+	defer span.End()
+
 	epsilon := addedTask.Epsilon
 	if epsilon == "" {
 		epsilon = internal.DefaultEpsilon
@@ -326,52 +376,85 @@ func (s *Scheduler) AddTask(ctx context.Context, addedTask *domain.AddTask) erro
 		addedTask.ID = uuid.New().String()
 	}
 
+	carrier := propagation.MapCarrier{}
+	otel.GetTextMapPropagator().Inject(ctx, carrier)
+
 	task := &domain.Task{
-		ID:           addedTask.ID,
-		Name:         addedTask.Name,
-		TaskType:     addedTask.TaskType,
-		Reoccurrence: addedTask.Reoccurrence,
-		Command:      addedTask.Command,
-		Disabled:     addedTask.Disabled,
-		Epsilon:      epsilon,
-		Retries:      retries,
-		Schedule:     addedTask.Schedule,
-		NextRunAt:    nextRun,
+		ID:            addedTask.ID,
+		Name:          addedTask.Name,
+		TaskType:      addedTask.TaskType,
+		Reoccurrence:  addedTask.Reoccurrence,
+		Command:       addedTask.Command,
+		Disabled:      addedTask.Disabled,
+		Epsilon:       epsilon,
+		Retries:       retries,
+		Schedule:      addedTask.Schedule,
+		NextRunAt:     nextRun,
+		TraceMetadata: carrier,
 	}
 
 	if err := s.StorageEngine.AddTask(ctx, task); err != nil {
+		span.SetAttributes(
+			attribute.String("error.message", err.Error()),
+		)
 		return err
 	}
+
+	span.SetAttributes(
+		attribute.String("task.id", task.ID),
+		attribute.String("task.next_run_at", nextRun.String()),
+	)
 	return nil
 }
 
 // DeleteTask deletes a task from the storage engine
 func (s *Scheduler) DeleteTask(ctx context.Context, taskID string) error {
+	ctx, span := s.tracer.Start(ctx, "scheduler.delete_task")
+	defer span.End()
+
 	return s.StorageEngine.DeleteTask(ctx, taskID)
 }
 
 // GetTask gets a task from the storage engine
 func (s *Scheduler) GetTask(ctx context.Context, taskID string) (*domain.Task, error) {
+	ctx, span := s.tracer.Start(ctx, "scheduler.get_task")
+	defer span.End()
+
 	return s.StorageEngine.GetTask(ctx, taskID)
 }
 
 // GetPendingTasks gets all pending tasks from the storage engine
 func (s *Scheduler) GetPendingTasks(ctx context.Context) ([]*domain.Task, error) {
+	ctx, span := s.tracer.Start(ctx, "scheduler.get_pending_task")
+	defer span.End()
+
 	return s.StorageEngine.GetPendingTasks(ctx)
 }
 
 func (s *Scheduler) DisableTask(ctx context.Context, taskID string) error {
+	ctx, span := s.tracer.Start(ctx, "scheduler.disable_task")
+	defer span.End()
+
 	return s.StorageEngine.DisableTask(ctx, taskID)
 }
 
 func (s *Scheduler) EnableTask(ctx context.Context, taskID string) error {
+	ctx, span := s.tracer.Start(ctx, "scheduler.enable_task")
+	defer span.End()
+
 	return s.StorageEngine.EnableTask(ctx, taskID)
 }
 
 func (s *Scheduler) GetAllTasks(ctx context.Context, status string, limit int, offset int) (*domain.PaginatedList[*domain.TaskListResponse], error) {
+	ctx, span := s.tracer.Start(ctx, "scheduler.get_all_tasks")
+	defer span.End()
+
 	return s.StorageEngine.GetAllTasks(ctx, status, limit, offset)
 }
 
 func (s *Scheduler) GetTaskStatsList(ctx context.Context, taskID string, status string, limit int, offset int) (*domain.PaginatedList[*domain.TaskStat], error) {
+	ctx, span := s.tracer.Start(ctx, "scheduler.get_task_stats_list")
+	defer span.End()
+
 	return s.StorageEngine.GetTaskStatsList(ctx, taskID, status, limit, offset)
 }

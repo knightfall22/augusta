@@ -21,7 +21,7 @@ import (
 func setup(t *testing.T) internal.StorageEngine {
 	var store internal.StorageEngine
 	if stoageEngine == "mongodb" {
-		se, err := mongoStorage.NewMongoStore("augusta-test", mongoURI)
+		se, err := mongoStorage.NewMongoStore("augusta-test", mongoURI, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

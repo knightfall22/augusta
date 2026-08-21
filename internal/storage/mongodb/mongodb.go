@@ -10,10 +10,19 @@ import (
 	pb "github.com/knightfall22/augusta/internal/api/v1"
 	"github.com/knightfall22/augusta/internal/domain"
 	"github.com/knightfall22/augusta/utils"
+	"github.com/sirupsen/logrus"
 	"github.com/sosodev/duration"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"go.opentelemetry.io/contrib/bridges/otellogrus"
+	"go.opentelemetry.io/contrib/instrumentation/go.mongodb.org/mongo-driver/v2/mongo/otelmongo"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	otelcodes "go.opentelemetry.io/otel/codes"
+	logOtel "go.opentelemetry.io/otel/log"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 )
 
 var leaseID = "augusta-lease"
@@ -23,13 +32,21 @@ type MongoStore struct {
 	tasks     *mongo.Collection
 	taskStats *mongo.Collection
 	lease     *mongo.Collection
+	tracer    trace.Tracer
+	logger    *logrus.Entry
 }
 
-func NewMongoStore(DBName, uri string) (*MongoStore, error) {
+func NewMongoStore(DBName, uri string, tp trace.TracerProvider, logger logOtel.LoggerProvider) (*MongoStore, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
 	clientOptions := options.Client().ApplyURI(uri)
+
+	clientOptions.Monitor = otelmongo.NewMonitor(
+		//Todo: Might need to remove this
+		otelmongo.WithTracerProvider(tp),
+	)
+
 	client, err := mongo.Connect(clientOptions)
 	if err != nil {
 		log.Fatalf("An error has occured: %v\n", err)
@@ -73,11 +90,35 @@ func NewMongoStore(DBName, uri string) (*MongoStore, error) {
 		log.Fatalf("An error has occured: %v\n", err)
 	}
 
+	var t trace.Tracer
+	if tp != nil {
+		t = tp.Tracer("github.com/knightfall22/augusta/internal/storage/mongodb")
+	} else {
+		t = otel.Tracer("github.com/knightfall22/augusta/internal/storage/mongodb")
+	}
+
+	DBLogger := logrus.New()
+	if logger == nil {
+		hook := otellogrus.NewHook(
+			"github.com/knightfall22/augusta/scheduler",
+		)
+		DBLogger.AddHook(hook)
+	} else {
+		hook := otellogrus.NewHook(
+			"github.com/knightfall22/augusta/scheduler",
+			otellogrus.WithLoggerProvider(logger),
+		)
+		DBLogger.AddHook(hook)
+	}
+	DBLogger.SetFormatter(logrus.StandardLogger().Formatter)
+
 	return &MongoStore{
 		db:        db,
 		tasks:     db.Collection("tasks"),
 		taskStats: db.Collection("task_stats"),
 		lease:     db.Collection("leases"),
+		tracer:    t,
+		logger:    logrus.WithField("module", "storage"),
 	}, nil
 
 }
@@ -120,8 +161,8 @@ func (m *MongoStore) GetPendingTasks(ctx context.Context) ([]*domain.Task, error
 		"disabled": false,
 		"status":   "pending",
 		"$or": []bson.M{
-			{"next_run_at": bson.M{"$lt": time.Now().UTC().Add(20 * time.Second)}},
-			{"next_run_at": bson.M{"$gt": time.Now().UTC().Add(20 * time.Second)}},
+			{"next_run_at": bson.M{"$lt": time.Now().UTC().Add(10 * time.Second)}},
+			{"next_run_at": bson.M{"$gt": time.Now().UTC().Add(10 * time.Second)}},
 		},
 	}
 
@@ -159,6 +200,8 @@ func (m *MongoStore) GetPendingTasks(ctx context.Context) ([]*domain.Task, error
 }
 
 func (m *MongoStore) GetLeaseExpiredTasks(ctx context.Context) error {
+	useLogger := m.logger.WithContext(ctx).WithField("method", "GetLeaseExpiredTasks")
+
 	filter := bson.M{
 		"disabled": false,
 		"$or": []bson.M{
@@ -167,6 +210,9 @@ func (m *MongoStore) GetLeaseExpiredTasks(ctx context.Context) error {
 		},
 		"visibility_timeout": bson.M{"$lt": time.Now().UTC()},
 	}
+
+	ctx, span := m.tracer.Start(ctx, "task_reconciliation")
+	defer span.End()
 
 	cursor, err := m.tasks.Find(ctx, filter, options.Find().SetLimit(100))
 	if err != nil {
@@ -180,7 +226,16 @@ func (m *MongoStore) GetLeaseExpiredTasks(ctx context.Context) error {
 			return err
 		}
 
+		carrier := propagation.MapCarrier(task.TraceMetadata)
+
+		taskCtx := otel.GetTextMapPropagator().Extract(context.Background(), carrier)
+		link := trace.Link{
+			SpanContext: trace.SpanContextFromContext(taskCtx),
+		}
+
 		if task.CurrentRetries >= task.Retries {
+			_, failSpan := m.tracer.Start(ctx, "task.status=failed", trace.WithLinks(link))
+
 			if _, err := m.tasks.UpdateByID(ctx, task.ID, bson.M{
 				"$set": bson.M{
 					"disabled":           true,
@@ -191,10 +246,22 @@ func (m *MongoStore) GetLeaseExpiredTasks(ctx context.Context) error {
 			}); err != nil {
 				return err
 			}
+
+			failSpan.SetStatus(otelcodes.Error, "task disabled after max retries due to timeouts or missing workers")
+			failSpan.SetAttributes(
+				attribute.String("task.id", task.ID),
+			)
+			failSpan.End()
+			useLogger.Errorf("task %s disabled after max retries due to timeouts or missing workers", task.ID)
 			return nil
 		}
 
 		next_run_at := internal.CalculateExponientialBackoff(task.Epsilon, task.CurrentRetries)
+
+		_, retrySpan := m.tracer.Start(ctx, "task.status=retry", trace.WithLinks(link))
+		retrySpan.SetAttributes(
+			attribute.String("task.id", task.ID),
+		)
 
 		if _, err := m.tasks.UpdateByID(ctx, task.ID, bson.M{
 			"$set": bson.M{
@@ -206,8 +273,17 @@ func (m *MongoStore) GetLeaseExpiredTasks(ctx context.Context) error {
 				"next_run_at":        next_run_at,
 			},
 		}); err != nil {
+			retrySpan.RecordError(err)
+			retrySpan.SetStatus(otelcodes.Error, "failed to retry task")
+			retrySpan.End()
 			return err
 		}
+
+		retrySpan.SetAttributes(
+			attribute.Int("current_retries", task.CurrentRetries+1),
+			attribute.String("next_run_at", next_run_at.String()),
+		)
+		retrySpan.End()
 
 	}
 
@@ -246,8 +322,8 @@ func (m *MongoStore) ProcessTaskResult(ctx context.Context, result *pb.TaskResul
 
 		switch result.Status {
 		case pb.Status_OK:
-			//calculate next run time if reoccurrence is greater that zero
-			if task.Reoccurrence == -1 {
+			switch task.Reoccurrence {
+			case -1:
 				//run indefinitely
 				nextRunDuration, _ := duration.Parse(task.Schedule)
 				nextRun := time.Now().UTC().Add(nextRunDuration.ToTimeDuration())
@@ -259,7 +335,7 @@ func (m *MongoStore) ProcessTaskResult(ctx context.Context, result *pb.TaskResul
 					bson.E{Key: "last_run_at", Value: time.Now().UTC()},
 					bson.E{Key: "last_success", Value: time.Now().UTC()},
 				)
-			} else if task.Reoccurrence == 0 {
+			case 0:
 				set = append(set,
 					bson.E{Key: "status", Value: "finished"},
 					bson.E{Key: "next_run_at", Value: time.Time{}},
@@ -267,7 +343,7 @@ func (m *MongoStore) ProcessTaskResult(ctx context.Context, result *pb.TaskResul
 					bson.E{Key: "last_run_at", Value: time.Now().UTC()},
 					bson.E{Key: "last_success", Value: time.Now().UTC()},
 				)
-			} else {
+			default:
 				nextRunDuration, _ := duration.Parse(task.Schedule)
 				nextRun := time.Now().UTC().Add(nextRunDuration.ToTimeDuration())
 
@@ -279,7 +355,6 @@ func (m *MongoStore) ProcessTaskResult(ctx context.Context, result *pb.TaskResul
 					bson.E{Key: "last_success", Value: time.Now().UTC()},
 					bson.E{Key: "reoccurrence", Value: task.Reoccurrence - 1},
 				)
-
 			}
 		case pb.Status_ERROR:
 			if task.CurrentRetries != task.Retries {
@@ -329,8 +404,24 @@ func (m *MongoStore) ProcessTaskResult(ctx context.Context, result *pb.TaskResul
 
 func (m *MongoStore) ProcessBatchTaskResult(ctx context.Context, results []*pb.TaskResult) error {
 	for _, result := range results {
+		linkedCtx := trace.Link{
+			SpanContext: trace.SpanContextFromContext(ctx),
+		}
+
+		ctx := otel.GetTextMapPropagator().Extract(
+			context.Background(),
+			propagation.MapCarrier(result.TraceMetadata),
+		)
+		ctx, span := m.tracer.Start(ctx, "dispatcher.process_task_result", trace.WithLinks(linkedCtx))
+		span.SetAttributes(
+			attribute.String("task.id", result.TaskId),
+		)
+		defer span.End()
+
 		err := m.ProcessTaskResult(ctx, result)
 		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(otelcodes.Error, err.Error())
 			return err
 		}
 	}

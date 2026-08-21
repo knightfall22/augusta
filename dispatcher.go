@@ -2,7 +2,9 @@ package augusta
 
 import (
 	"context"
+	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"time"
 
@@ -10,6 +12,12 @@ import (
 	pb "github.com/knightfall22/augusta/internal/api/v1"
 	"github.com/knightfall22/augusta/internal/domain"
 	"github.com/sirupsen/logrus"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	otelcodes "go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type SessionStore interface {
@@ -18,7 +26,7 @@ type SessionStore interface {
 	UpdateWorkerSession(workerID string) error
 	DeleteWorkerSession(workerID string) error
 	GetAllSessions() []*WorkerSession
-	DiscardFaultyWorkers() error
+	DiscardFaultyWorkers() (int64, error)
 }
 
 type SchedulerAlgorithm interface {
@@ -61,12 +69,24 @@ type Dispatcher struct {
 	wg     *sync.WaitGroup
 	logger *logrus.Entry
 
+	meter metric.Meter
+
 	// timeout is the polling interval (in seconds) that dictates how often the
 	// background 'run' loop hits the Store asking for new PENDING tasks.
 	// It also dictates the pacing of the database lease 'reaper' loop.
 	timeout int
 
 	done chan struct{}
+
+	activeWorkerCount metric.Int64UpDownCounter
+
+	resultTasksCount metric.Int64Counter
+
+	taskLatencyHistogram metric.Float64Histogram
+
+	schedulingLagHistogram metric.Float64Histogram
+
+	tracer trace.Tracer
 	pb.UnimplementedSchedulerServiceServer
 }
 
@@ -91,6 +111,8 @@ type DispatcherOption struct {
 	// output formats (like JSON), and hooks (like sending fatal errors to Sentry).
 	Logger *logrus.Entry
 
+	Meter metric.Meter
+
 	// Timeout defines the core heartbeat rhythm of the Control Plane (in seconds).
 	// 1. It dictates how often the Dispatcher polls the Store for new tasks.
 	// 2. It is multiplied by 2 to determine the Reaper's interval (how often the
@@ -110,9 +132,11 @@ type DispatcherOption struct {
 	// aggressively evicts it from the WorkerStore.
 	// If set to 0, it defaults to 10 seconds.
 	FaultyWorkerTimeout time.Duration
+
+	Tracer trace.Tracer
 }
 
-func NewDispatcher(opts DispatcherOption) *Dispatcher {
+func NewDispatcher(opts DispatcherOption) (*Dispatcher, error) {
 
 	if opts.Timeout == 0 {
 		opts.Timeout = 5
@@ -122,16 +146,58 @@ func NewDispatcher(opts DispatcherOption) *Dispatcher {
 		opts.FaultyWorkerTimeout = 30
 	}
 
-	return &Dispatcher{
-		Store:               opts.Store,
-		timeout:             opts.Timeout,
-		done:                make(chan struct{}, 1),
-		logger:              opts.Logger,
-		wg:                  opts.Wg,
-		faultyWorkerTimeout: opts.FaultyWorkerTimeout,
-		WorkerStore:         NewWorkerSessionStore(0),
-		Scheduler:           &RoundRobin{Name: "RoundRobin"},
+	activceWorkerCount, err := opts.Meter.Int64UpDownCounter(
+		"scheduler.active_workers",
+		metric.WithDescription("The current number of workers connected to the scheduler"),
+		metric.WithUnit("{workers}"),
+	)
+	if err != nil {
+		return nil, err
 	}
+
+	resultTasksCount, err := opts.Meter.Int64Counter(
+		"scheduler.result_tasks",
+		metric.WithDescription("The total number of tasks processed by the scheduler"),
+		metric.WithUnit("{tasks}"),
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	taskLatencyHistogram, err := opts.Meter.Float64Histogram(
+		"scheduler.task.duration",
+		metric.WithDescription("Measures the duration of task execution"),
+		metric.WithUnit("s"),
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	schedulingLagHistogram, err := opts.Meter.Float64Histogram(
+		"scheduler.task.scheduling_lag",
+		metric.WithDescription("Measures the discrepancy between task NextRunAt and actual dispatch time"),
+		metric.WithUnit("s"),
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	return &Dispatcher{
+		Store:                  opts.Store,
+		timeout:                opts.Timeout,
+		done:                   make(chan struct{}, 1),
+		logger:                 opts.Logger.WithField("module", "dispatcher"),
+		wg:                     opts.Wg,
+		faultyWorkerTimeout:    opts.FaultyWorkerTimeout,
+		WorkerStore:            NewWorkerSessionStore(0),
+		Scheduler:              &RoundRobin{Name: "RoundRobin"},
+		tracer:                 opts.Tracer,
+		meter:                  opts.Meter,
+		activeWorkerCount:      activceWorkerCount,
+		resultTasksCount:       resultTasksCount,
+		taskLatencyHistogram:   taskLatencyHistogram,
+		schedulingLagHistogram: schedulingLagHistogram,
+	}, nil
 }
 
 // Run acts as the ignition switch for the Augusta Control Plane.
@@ -169,13 +235,18 @@ func (p *Dispatcher) run(ctx context.Context) {
 		for {
 			select {
 			case <-ticker.C:
-				tasks, err := p.Store.GetPendingTasks(ctx)
+				loopCtx, span := p.tracer.Start(ctx, "dispatcher.run")
+
+				tasks, err := p.Store.GetPendingTasks(loopCtx)
 				if err != nil {
 					logger.Error(err)
+					span.SetStatus(otelcodes.Error, err.Error())
+					span.End()
 					return
 				}
 
-				p.dispatch(ctx, tasks)
+				p.dispatch(loopCtx, tasks)
+				span.End()
 
 			case <-ctx.Done():
 				logger.Info("Context Cancelled Stopping dispatcher")
@@ -200,10 +271,22 @@ func (p *Dispatcher) reaper(ctx context.Context) {
 		for {
 			select {
 			case <-time.After(reaperTimeout):
+				ctx, span := p.tracer.Start(ctx, "dispatcher.reaper")
+				span.SetAttributes(
+					attribute.String("dispatcher.reaper.timeout", fmt.Sprintf("%f", reaperTimeout.Seconds())),
+				)
+
 				if err := p.Store.GetLeaseExpiredTasks(ctx); err != nil {
 					logger.Error(err)
+					span.RecordError(err)
+					span.SetStatus(otelcodes.Error, err.Error())
+					span.SetAttributes(
+						attribute.String("error.message", err.Error()),
+					)
+					span.End()
 					return
 				}
+				span.End()
 			case <-ctx.Done():
 				logger.Info("Context Cancelled Stopping reaper")
 				return
@@ -222,10 +305,16 @@ func (p *Dispatcher) reapDeadWorkers(ctx context.Context) {
 		for {
 			select {
 			case <-time.After(p.faultyWorkerTimeout):
-				if err := p.WorkerStore.DiscardFaultyWorkers(); err != nil {
+				n, err := p.WorkerStore.DiscardFaultyWorkers()
+				if err != nil {
 					logger.Error(err)
 					return
 				}
+
+				logger.Infof("Evicted %d workers", n)
+
+				p.activeWorkerCount.Add(context.Background(), -n)
+
 			case <-ctx.Done():
 				logger.Info("Context Cancelled Stopping reaper")
 				return
@@ -245,8 +334,6 @@ func (p *Dispatcher) dispatch(ctx context.Context, tasks []*domain.Task) {
 	if len(tasks) > 0 {
 		workers := p.WorkerStore.GetAllSessions()
 
-		p.logger.Infof("dispatching %d tasks to %d workers", len(tasks), len(workers))
-
 		if len(workers) > 0 {
 			//TODO: Might need to remove `SelectCandidateWorkers`
 			workers = p.Scheduler.SelectCandidateWorkers(tasks, workers)
@@ -255,7 +342,19 @@ func (p *Dispatcher) dispatch(ctx context.Context, tasks []*domain.Task) {
 
 			p.logger.Infof("worker selected: %s", worker.WorkerID)
 
+			ctx, span := p.tracer.Start(ctx, "dispatcher.dispatch")
+			span.SetAttributes(
+				attribute.String("worker.id", worker.WorkerID),
+				attribute.Int("task_count", len(tasks)),
+			)
+			defer span.End()
+
+			for _, task := range tasks {
+				task.WithParentTrace(ctx)
+			}
 			worker.taskChannel <- tasks
+
+			p.logger.Infof("sent %d tasks to worker: %s", len(tasks), worker.WorkerID)
 		}
 	}
 	p.logger.Debug("no workers available")
@@ -268,13 +367,20 @@ func (p *Dispatcher) dispatch(ctx context.Context, tasks []*domain.Task) {
 // It acts as the bridge between internal Go memory (the taskChannel) and
 // external network I/O (the gRPC stream).
 func (p *Dispatcher) dispatchListener(workerID string) {
+	useLogger := p.logger.WithField("method", "dispatchListener")
+
 	workerSession, err := p.WorkerStore.GetWorkerSession(workerID)
 	if err != nil {
 		return
 	}
 
-	p.logger.Infof("beginning listener for sending tasks to worker: %s", workerID)
+	useLogger.Infof("beginning listener for sending tasks to worker: %s", workerID)
 	p.wg.Go(func() {
+		defer func() {
+
+			p.activeWorkerCount.Add(context.Background(), -1)
+
+		}()
 		for {
 			select {
 			case tasks := <-workerSession.taskChannel:
@@ -285,15 +391,20 @@ func (p *Dispatcher) dispatchListener(workerID string) {
 						},
 					},
 				}); err != nil {
+					useLogger.Errorf("failed to send tasks to worker: %s", workerID)
 					p.WorkerStore.DeleteWorkerSession(workerID)
 					return
 				}
 
+				useLogger.Infof("Dispatched %d tasks to worker[%s]", len(tasks), workerID)
+
 			case <-workerSession.Stream.Context().Done():
+				useLogger.Infof("worker connection closed: %s", workerID)
 				p.WorkerStore.DeleteWorkerSession(workerID)
 				return
 
 			case <-p.done:
+				useLogger.Info("Dispatcher Stopped")
 				p.WorkerStore.DeleteWorkerSession(workerID)
 				return
 			}
@@ -327,21 +438,33 @@ func (p *Dispatcher) ConnectSession(stream pb.SchedulerService_ConnectSessionSer
 
 		switch msg := message.Payload.(type) {
 		case *pb.ClientMessage_Register:
+			useLogger := p.logger.WithField("method", "ConnectSession").WithField("worker_id", msg.Register.GetWorkerId())
+
 			existPrev, err := p.registerWorker(msg, stream)
 			if err != nil {
+
+				useLogger.Errorf("failed to register worker: %v", err)
 				return err
 			}
 			if err := stream.Send(&pb.ServerMessage{
 				Payload: &pb.ServerMessage_Ack{},
 			}); err != nil {
+
 				p.logger.Errorf("failed to send ack: %v", err)
 				return err
 			}
 
-			p.logger.Printf("registering worker[%v]", msg.Register.GetWorkerId())
+			useLogger.Infof("acknowledged worker[%v]", msg.Register.GetWorkerId())
 			if !existPrev {
 				p.dispatchListener(msg.Register.GetWorkerId())
+
+				p.activeWorkerCount.Add(stream.Context(), 1, metric.WithAttributes(
+					attribute.String("worker.id", msg.Register.GetWorkerId()),
+					attribute.String("worker.tags", strings.Join(msg.Register.GetSupportedTags(), ",")),
+				))
+
 			}
+
 		case *pb.ClientMessage_TaskHeartbeat:
 			activeTasks := msg.TaskHeartbeat.GetActiveTaskIds()
 
@@ -351,18 +474,136 @@ func (p *Dispatcher) ConnectSession(stream pb.SchedulerService_ConnectSessionSer
 		case *pb.ClientMessage_TaskResult:
 			p.logger.Debugf("received task result from worker[%s]: %v", msg.TaskResult.WorkerId, msg.TaskResult)
 
-			err := p.Store.ProcessTaskResult(stream.Context(), msg.TaskResult)
+			inceptionCtx := otel.GetTextMapPropagator().Extract(
+				stream.Context(),
+				propagation.MapCarrier(msg.TaskResult.TraceMetadata),
+			)
+
+			ctx, span := p.tracer.Start(inceptionCtx, "dispatcher.process_task_result")
+			span.SetAttributes(
+				attribute.String("task.id", msg.TaskResult.GetTaskId()),
+				attribute.String("worker.id", msg.TaskResult.GetWorkerId()),
+			)
+
+			if msg.TaskResult.GetStatus() == pb.Status_ERROR {
+				span.RecordError(fmt.Errorf("task failed: %s", msg.TaskResult.GetErrorMessage()))
+				span.SetStatus(otelcodes.Error, "task failed")
+				span.SetAttributes(
+					attribute.String("status", msg.TaskResult.GetStatus().String()),
+				)
+
+				p.resultTasksCount.Add(ctx, 1, metric.WithAttributes(
+					attribute.String("status", msg.TaskResult.GetStatus().String()),
+					attribute.String("worker.id", msg.TaskResult.GetWorkerId()),
+					attribute.Bool("worker.batch.type", false),
+				))
+
+				dispatch_time := time.UnixMilli(msg.TaskResult.GetDispatchTime())
+				duration := time.Since(dispatch_time).Seconds()
+
+				p.taskLatencyHistogram.Record(ctx, duration, metric.WithAttributes(
+					attribute.String("status", msg.TaskResult.GetStatus().String()),
+					attribute.String("worker.id", msg.TaskResult.GetWorkerId()),
+					attribute.Bool("worker.batch.type", false),
+				))
+
+			} else {
+				span.SetStatus(otelcodes.Ok, "task completed successfully")
+				span.SetAttributes(
+					attribute.String("status", msg.TaskResult.GetStatus().String()),
+				)
+
+				p.resultTasksCount.Add(ctx, 1, metric.WithAttributes(
+					attribute.String("status", msg.TaskResult.GetStatus().String()),
+					attribute.String("worker.id", msg.TaskResult.GetWorkerId()),
+					attribute.Bool("worker.batch.type", false),
+				))
+
+				dispatch_time := time.UnixMilli(msg.TaskResult.GetDispatchTime())
+				duration := time.Since(dispatch_time).Seconds()
+
+				p.taskLatencyHistogram.Record(ctx, duration, metric.WithAttributes(
+					attribute.String("status", msg.TaskResult.GetStatus().String()),
+					attribute.String("worker.id", msg.TaskResult.GetWorkerId()),
+				))
+
+			}
+
+			p.schedulingLagHistogram.Record(ctx, msg.TaskResult.ExecutionLag, metric.WithAttributes(
+				attribute.String("worker.id", msg.TaskResult.GetWorkerId()),
+				attribute.Bool("worker.batch.type", false),
+			))
+
+			err := p.Store.ProcessTaskResult(ctx, msg.TaskResult)
 			if err != nil {
 				p.logger.Errorf("error processing tasks %v", err)
+				span.RecordError(err)
+				span.SetStatus(otelcodes.Error, err.Error())
+				span.End()
 				return err
 			}
+
+			span.End()
 		case *pb.ClientMessage_TaskResultBatch:
 			p.logger.Debugf("received result of %d tasks from worker[%s]", len(msg.TaskResultBatch.Results), msg.TaskResultBatch.WorkerId)
-			err := p.Store.ProcessBatchTaskResult(stream.Context(), msg.TaskResultBatch.GetResults())
+			flushCtx := otel.GetTextMapPropagator().Extract(
+				stream.Context(),
+				propagation.MapCarrier(msg.TaskResultBatch.TraceMetadata),
+			)
+
+			ctx, span := p.tracer.Start(flushCtx, "dispatcher.process_batch_result")
+			span.SetAttributes(
+				attribute.Int("batch.size", len(msg.TaskResultBatch.Results)),
+				attribute.String("worker.id", msg.TaskResultBatch.WorkerId),
+			)
+
+			p.resultTasksCount.Add(ctx, int64(len(msg.TaskResultBatch.Results)), metric.WithAttributes(
+				attribute.Int("batch.size", len(msg.TaskResultBatch.Results)),
+				attribute.String("worker.id", msg.TaskResultBatch.WorkerId),
+				attribute.Bool("batch.worker.type", true),
+			))
+
+			for _, task := range msg.TaskResultBatch.Results {
+				if task.GetStatus() == pb.Status_ERROR {
+
+					dispatch_time := time.UnixMilli(task.GetDispatchTime())
+					duration := time.Since(dispatch_time).Seconds()
+
+					p.taskLatencyHistogram.Record(ctx, duration, metric.WithAttributes(
+						attribute.String("status", task.GetStatus().String()),
+						attribute.String("worker.id", task.GetWorkerId()),
+						attribute.Bool("batch.worker.type", true),
+					))
+
+				} else {
+
+					dispatch_time := time.UnixMilli(task.GetDispatchTime())
+					duration := time.Since(dispatch_time).Seconds()
+
+					p.taskLatencyHistogram.Record(ctx, duration, metric.WithAttributes(
+						attribute.String("status", task.GetStatus().String()),
+						attribute.String("worker.id", task.GetWorkerId()),
+						attribute.Bool("batch.worker.type", true),
+					))
+
+				}
+
+				p.schedulingLagHistogram.Record(ctx, task.GetExecutionLag(), metric.WithAttributes(
+					attribute.String("worker.id", task.GetWorkerId()),
+					attribute.Bool("worker.batch.type", false),
+				))
+			}
+
+			err := p.Store.ProcessBatchTaskResult(ctx, msg.TaskResultBatch.GetResults())
 			if err != nil {
 				p.logger.Errorf("error processing batch tasks %v", err)
+				span.RecordError(err)
+				span.SetStatus(otelcodes.Error, err.Error())
+				span.End()
 				return err
 			}
+
+			span.End()
 		}
 	}
 }

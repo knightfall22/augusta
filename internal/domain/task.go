@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"time"
@@ -8,6 +9,8 @@ import (
 	pb "github.com/knightfall22/augusta/internal/api/v1"
 	"github.com/knightfall22/augusta/utils"
 	"github.com/sosodev/duration"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
 )
 
 type Status string
@@ -66,6 +69,22 @@ type Task struct {
 	LastRunAt time.Time
 
 	Status Status
+
+	TraceMetadata propagation.MapCarrier
+
+	parentTrace propagation.MapCarrier
+}
+
+func (t *Task) WithParentTrace(ctx context.Context) {
+	carrier := propagation.MapCarrier{}
+	otel.GetTextMapPropagator().Inject(ctx, carrier)
+
+	t.parentTrace = carrier
+}
+
+func (t *Task) ExtractParentTrace() context.Context {
+	carrier := propagation.MapCarrier(t.parentTrace)
+	return otel.GetTextMapPropagator().Extract(context.Background(), carrier)
 }
 
 type AddTask struct {
@@ -118,21 +137,24 @@ func SerializeTasksToProtobuf(tasks []*Task) []*pb.Task {
 
 func SerializeToProtobuf(task *Task) *pb.Task {
 	return &pb.Task{
-		Id:             task.ID,
-		Name:           task.Name,
-		TaskType:       task.TaskType,
-		Command:        task.Command,
-		Disabled:       task.Disabled,
-		Retries:        int32(task.Retries),
-		CurrentRetries: int32(task.CurrentRetries),
-		Reoccurrence:   int64(task.Reoccurrence),
-		Epsilon:        task.Epsilon,
-		LastSuccess:    task.LastSuccess.Unix(),
-		LastError:      task.LastError.Unix(),
-		Schedule:       task.Schedule,
-		Status:         string(task.Status),
-		NextRunAt:      task.NextRunAt.Unix(),
-		LastRunAt:      task.LastRunAt.Unix(),
+		Id:                  task.ID,
+		Name:                task.Name,
+		TaskType:            task.TaskType,
+		Command:             task.Command,
+		Disabled:            task.Disabled,
+		Retries:             int32(task.Retries),
+		CurrentRetries:      int32(task.CurrentRetries),
+		Reoccurrence:        int64(task.Reoccurrence),
+		Epsilon:             task.Epsilon,
+		LastSuccess:         task.LastSuccess.UnixMilli(),
+		LastError:           task.LastError.UnixMilli(),
+		Schedule:            task.Schedule,
+		Status:              string(task.Status),
+		NextRunAt:           task.NextRunAt.UnixMilli(),
+		LastRunAt:           task.LastRunAt.UnixMilli(),
+		TraceMetadata:       map[string]string(task.TraceMetadata),
+		ParentTraceMetadata: map[string]string(task.parentTrace),
+		DispatchTime:        time.Now().UnixMilli(),
 	}
 }
 
@@ -153,6 +175,8 @@ func DeserializeFromProtobuf(task *pb.Task) *Task {
 		NextRunAt:      time.Unix(task.NextRunAt, 0),
 		LastRunAt:      time.Unix(task.LastRunAt, 0),
 		Reoccurrence:   int(task.Reoccurrence),
+		TraceMetadata:  propagation.MapCarrier(task.TraceMetadata),
+		parentTrace:    propagation.MapCarrier(task.ParentTraceMetadata),
 	}
 }
 

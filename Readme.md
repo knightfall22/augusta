@@ -19,7 +19,7 @@ View architecture [here](Architecture.md)
 - [x] Lease based leader election of schedulers
 - [x] Enable and Disable tasks
 - [x] Worker task batching
-- [ ] Task statistics
+- [x] Task statistics
 - [ ] Monitoring dashboard
 - [ ] mTLS
 - [ ] EPVM scheduling algorithm

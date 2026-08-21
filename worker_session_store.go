@@ -74,15 +74,17 @@ func (w *WorkerSessionStore) DeleteWorkerSession(workerID string) error {
 	return nil
 }
 
-func (w *WorkerSessionStore) DiscardFaultyWorkers() error {
+func (w *WorkerSessionStore) DiscardFaultyWorkers() (int64, error) {
 	w.Lock()
 	defer w.Unlock()
 
+	var count int64
 	for k, v := range w.Workers {
 		if time.Now().UTC().After(v.LastHeartbeat) {
 			if time.Now().UTC().Sub(v.LastHeartbeat) > w.aggregiousTime {
 				delete(w.Workers, k)
 				delete(w.notice, k)
+				count++
 				continue
 			} else if time.Now().UTC().Sub(v.LastHeartbeat) > w.noticeTime {
 				w.notice[k] = struct{}{}
@@ -91,7 +93,7 @@ func (w *WorkerSessionStore) DiscardFaultyWorkers() error {
 		}
 	}
 
-	return nil
+	return count, nil
 }
 
 func (w *WorkerSessionStore) UpdateWorkerSession(workerID string) error {

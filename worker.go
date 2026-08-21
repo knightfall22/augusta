@@ -10,6 +10,13 @@ import (
 	pb "github.com/knightfall22/augusta/internal/api/v1"
 	"github.com/knightfall22/augusta/internal/domain"
 	"github.com/sirupsen/logrus"
+	"go.opentelemetry.io/contrib/bridges/otellogrus"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	otelcodes "go.opentelemetry.io/otel/codes"
+	logOtel "go.opentelemetry.io/otel/log"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
@@ -105,6 +112,8 @@ type Worker struct {
 	// this channel, every infinite select loop inside the worker instantly catches
 	// the signal and cleanly terminates.
 	quit chan struct{}
+
+	tracer trace.Tracer
 }
 
 type WorkerOpts struct {
@@ -117,15 +126,33 @@ type WorkerOpts struct {
 	BatchMaxSize                 int
 	ActiveWorkerHeartBeatTimeout time.Duration
 	Processor                    Processor
+	Logger                       logOtel.LoggerProvider
+	TracerProvider               trace.TracerProvider
 }
 
 func NewWorker(opts WorkerOpts) (*Worker, error) {
-	logger := logrus.New()
-	logger.SetFormatter(logrus.StandardLogger().Formatter)
+
+	// logger := logrus.New()
+	// logger.SetFormatter(logrus.StandardLogger().Formatter)
 
 	grpcOpts := []grpc.DialOption{
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 	}
+
+	logger := logrus.New()
+	if opts.Logger == nil {
+		hook := otellogrus.NewHook(
+			"github.com/knightfall22/augusta/worker",
+		)
+		logger.AddHook(hook)
+	} else {
+		hook := otellogrus.NewHook(
+			"github.com/knightfall22/augusta/worker",
+			otellogrus.WithLoggerProvider(opts.Logger),
+		)
+		logger.AddHook(hook)
+	}
+	logger.SetFormatter(logrus.StandardLogger().Formatter)
 
 	conn, err := grpc.NewClient(opts.SchedulerAddr, grpcOpts...)
 	if err != nil {
@@ -155,6 +182,13 @@ func NewWorker(opts WorkerOpts) (*Worker, error) {
 		opts.ActiveWorkerHeartBeatTimeout = 2 * time.Second
 	}
 
+	var t trace.Tracer
+	if opts.TracerProvider != nil {
+		t = opts.TracerProvider.Tracer("github.com/knightfall22/augusta/worker")
+	} else {
+		t = otel.Tracer("github.com/knightfall22/augusta/worker")
+	}
+
 	return &Worker{
 		ID:                           opts.ID,
 		Tags:                         opts.Tags,
@@ -167,18 +201,21 @@ func NewWorker(opts WorkerOpts) (*Worker, error) {
 		currentBatch:                 make([]*pb.TaskResult, 0, opts.BatchMaxSize),
 		resultCh:                     make(chan *pb.TaskResult),
 		ActiveWorkerHeartBeatTimeout: opts.ActiveWorkerHeartBeatTimeout,
-		Logger:                       logger.WithField("ID", opts.ID),
+		Logger:                       logger.WithField("worker", opts.ID),
 		conn:                         conn,
 		client:                       client,
 		quit:                         make(chan struct{}),
 		active_tasks:                 make(map[string]struct{}),
+		tracer:                       t,
 	}, nil
 }
 
 func (w *Worker) Start(ctx context.Context) error {
+	useLogger := w.Logger.WithField("method", "Start")
+
 	stream, err := w.client.ConnectSession(ctx)
 	if err != nil {
-		w.Logger.Errorf("Cannot start connect session: %v", err)
+		useLogger.Errorf("Cannot start connect session: %v", err)
 		return err
 	}
 
@@ -192,6 +229,8 @@ func (w *Worker) Start(ctx context.Context) error {
 	if w.BatchTask {
 		w.batchProcessor()
 	}
+
+	useLogger.Info("Starting worker")
 	return nil
 }
 
@@ -202,14 +241,17 @@ func (w *Worker) Start(ctx context.Context) error {
 //     Control Plane. This prevents the L4 Load Balancer from dropping an idle TCP
 //     socket and prevents the Scheduler's Sweeper from prematurely evicting the session.
 func (w *Worker) workerHeartbeat() {
+	useLogger := w.Logger.WithField("method", "workerHeartbeat")
+
 	if err := w.stream.Send(&pb.ClientMessage{
 		Payload: &pb.ClientMessage_Register{
 			Register: &pb.RegisterWorker{
-				WorkerId: w.ID,
+				WorkerId:      w.ID,
+				SupportedTags: w.Tags,
 			},
 		},
 	}); err != nil {
-		w.Logger.Errorf("failed to registration message: %v", err)
+		useLogger.Errorf("failed to registration message: %v", err)
 		w.Close()
 		return
 	}
@@ -218,8 +260,10 @@ func (w *Worker) workerHeartbeat() {
 		for {
 			select {
 			case <-w.quit:
+				useLogger.Info("worker heartbeat stopped")
 				return
 			case <-w.stream.Context().Done():
+				useLogger.Info("stream closed")
 				return
 			case <-time.After(w.WorkerHeartbeatInterval):
 				if err := w.stream.Send(&pb.ClientMessage{
@@ -229,11 +273,11 @@ func (w *Worker) workerHeartbeat() {
 						},
 					},
 				}); err != nil {
-					w.Logger.Errorf("failed to heartbeat message: %v", err)
+					useLogger.Errorf("failed to heartbeat message: %v", err)
 
 					return
 				}
-				w.Logger.Infof("Sent heartbeat to scheduler")
+				useLogger.Infof("Sent heartbeat to scheduler")
 			}
 		}
 	})
@@ -247,34 +291,38 @@ func (w *Worker) workerHeartbeat() {
 // itself.
 func (w *Worker) msgListener() {
 	w.wg.Go(func() {
+		useLogger := w.Logger.WithField("method", "msgListener")
+
 		for {
 			select {
 			case <-w.quit:
+				useLogger.Info("msg listener stopped")
 				return
 			case <-w.stream.Context().Done():
+				useLogger.Info("stream closed")
 				return
 			default:
 			}
 			msg, err := w.stream.Recv()
 			if err == io.EOF {
-				w.Logger.Errorf("server closed the stream: %v", err)
+				useLogger.Errorf("server closed the stream: %v", err)
 				return
 			}
 			if err != nil {
-				w.Logger.Errorf("failed to receive message: %v", err)
+				useLogger.Errorf("failed to receive message: %v", err)
 				return
 			}
 
 			switch msg.Payload.(type) {
 			case *pb.ServerMessage_Tasks:
+				useLogger.Infof("received %d tasks from scheduler", len(msg.GetTasks().GetTasks()))
 				if w.BatchTask == true {
 					w.performBatchWork(msg.GetTasks().GetTasks())
 				} else {
-					w.Logger.Infof("received tasks: %d", len(msg.GetTasks().GetTasks()))
 					w.performWork(msg.GetTasks().GetTasks())
 				}
 			case *pb.ServerMessage_Ack:
-				w.Logger.Infof("Received ack from scheduler")
+				useLogger.Infof("Received ack from scheduler")
 			}
 		}
 	})
@@ -287,19 +335,50 @@ func (w *Worker) msgListener() {
 // the incoming batch and spins up an isolated, independent goroutine for each
 // task, returning almost instantly so the msgListener is never blocked.
 func (w *Worker) performWork(tasks []*pb.Task) {
-	logger := w.Logger.WithField("method", "performWork")
-
 	for _, t := range tasks {
 		w.mu.Lock()
 		w.active_tasks[t.Id] = struct{}{}
 		w.mu.Unlock()
 
 		go func() {
+			task := domain.DeserializeFromProtobuf(t)
+			dispatchTime := t.DispatchTime
+
+			parentCtx := task.ExtractParentTrace()
+
+			//extract inception trace metadata(original trace from scheduler server POST /tasks)
+			carrier := propagation.MapCarrier(t.TraceMetadata)
+			inceptionCtx := otel.GetTextMapPropagator().Extract(context.Background(), carrier)
+
+			ctx, span := w.tracer.Start(parentCtx, "perform_work", trace.WithLinks(
+				trace.Link{
+					SpanContext: trace.SpanContextFromContext(inceptionCtx),
+				},
+			))
+
+			logger := w.Logger.WithContext(ctx).WithField("method", "performWork")
+
+			span.SetAttributes(
+				attribute.String("task.id", t.Id),
+				attribute.String("task.name", t.Name),
+				attribute.String("task.type", t.TaskType),
+			)
+			defer span.End()
+
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+
 			defer func() {
 				if r := recover(); r != nil {
 					logger.Errorf("CRITICAL: Processor panicked on task %s: %v", t.Id, r)
 
-					w.sendTaskResult(t.Id, pb.Status_ERROR, "worker panic")
+					w.sendTaskResult(&sendTaskResult{
+						ctx:           ctx,
+						id:            task.ID,
+						status:        pb.Status_ERROR,
+						errMsg:        "worker panicked",
+						dispatch_time: dispatchTime,
+					})
 				}
 
 				w.mu.Lock()
@@ -308,19 +387,28 @@ func (w *Worker) performWork(tasks []*pb.Task) {
 
 			}()
 
-			ctx, cancel := context.WithCancel(w.stream.Context())
-			defer cancel()
-
-			task := domain.DeserializeFromProtobuf(t)
-
+			executionTime := time.Now()
 			if err := w.Processor.Process(ctx, task); err != nil {
 				logger.Errorf("failed to process task %s: %v", task.ID, err)
-
-				w.sendTaskResult(task.ID, pb.Status_ERROR, err.Error())
+				w.sendTaskResult(&sendTaskResult{
+					ctx:           ctx,
+					id:            task.ID,
+					status:        pb.Status_ERROR,
+					errMsg:        err.Error(),
+					dispatch_time: dispatchTime,
+					executionLag:  time.Since(executionTime).Seconds(),
+				})
 				return
 			}
 
-			if err := w.sendTaskResult(task.ID, pb.Status_OK, ""); err != nil {
+			if err := w.sendTaskResult(&sendTaskResult{
+				ctx:           ctx,
+				id:            task.ID,
+				status:        pb.Status_OK,
+				errMsg:        "",
+				dispatch_time: dispatchTime,
+				executionLag:  time.Since(executionTime).Seconds(),
+			}); err != nil {
 				logger.Errorf("failed to send task result for task %s: %v", task.ID, err)
 				return
 			}
@@ -329,17 +417,47 @@ func (w *Worker) performWork(tasks []*pb.Task) {
 
 }
 
-func (w *Worker) sendTaskResult(id string, status pb.Status, errMsg string) error {
-	return w.stream.Send(&pb.ClientMessage{
+type sendTaskResult struct {
+	ctx    context.Context
+	id     string
+	status pb.Status
+	errMsg string
+
+	dispatch_time int64
+	executionLag  float64
+}
+
+func (w *Worker) sendTaskResult(taskResult *sendTaskResult) error {
+	useLogger := w.Logger.WithContext(taskResult.ctx).WithField("method", "sendTaskResult")
+
+	outCarrier := propagation.MapCarrier{}
+	otel.GetTextMapPropagator().Inject(taskResult.ctx, outCarrier)
+
+	_, span := w.tracer.Start(taskResult.ctx, "send_task_result")
+	defer span.End()
+
+	err := w.stream.Send(&pb.ClientMessage{
 		Payload: &pb.ClientMessage_TaskResult{
 			TaskResult: &pb.TaskResult{
-				TaskId:       id,
-				Status:       status,
-				ErrorMessage: errMsg,
-				WorkerId:     w.ID,
+				TaskId:        taskResult.id,
+				Status:        taskResult.status,
+				ErrorMessage:  taskResult.errMsg,
+				WorkerId:      w.ID,
+				TraceMetadata: outCarrier,
+				DispatchTime:  taskResult.dispatch_time,
+				ExecutionLag:  taskResult.executionLag,
 			},
 		},
 	})
+
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(otelcodes.Error, err.Error())
+		useLogger.Errorf("failed to send task result: %v", err)
+		return err
+	}
+
+	return nil
 }
 
 // performBatchWork implements a high-throughput, fan-out execution model.
@@ -348,7 +466,6 @@ func (w *Worker) sendTaskResult(id string, status pb.Status, errMsg string) erro
 // This allows the background 'batchProcessor' loop to aggregate them and send them
 // to the Control Plane in large, network-efficient chunks.
 func (w *Worker) performBatchWork(tasks []*pb.Task) {
-	logger := w.Logger.WithField("method", "performBatchWork")
 
 	for _, t := range tasks {
 		w.mu.Lock()
@@ -356,14 +473,45 @@ func (w *Worker) performBatchWork(tasks []*pb.Task) {
 		w.mu.Unlock()
 
 		go func() {
+			task := domain.DeserializeFromProtobuf(t)
+
+			parentCtx := task.ExtractParentTrace()
+
+			//extract inception trace metadata(original trace from scheduler server POST /tasks)
+			carrier := propagation.MapCarrier(t.TraceMetadata)
+			inceptionCtx := otel.GetTextMapPropagator().Extract(context.Background(), carrier)
+
+			ctx, span := w.tracer.Start(parentCtx, "perform_batch_work", trace.WithLinks(
+				trace.Link{
+					SpanContext: trace.SpanContextFromContext(inceptionCtx),
+				},
+			))
+
+			logger := w.Logger.WithContext(ctx).WithField("method", "performBatchWork")
+
+			span.SetAttributes(
+				attribute.String("task.id", t.Id),
+				attribute.String("task.name", t.Name),
+				attribute.String("task.type", t.TaskType),
+			)
+			defer span.End()
+
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+
 			defer func() {
 				if r := recover(); r != nil {
 					logger.Errorf("CRITICAL: Processor panicked on task %s: %v", t.Id, r)
 
+					outCarrier := propagation.MapCarrier{}
+					otel.GetTextMapPropagator().Inject(ctx, outCarrier)
+
 					result := &pb.TaskResult{
-						TaskId:       t.Id,
-						Status:       pb.Status_ERROR,
-						ErrorMessage: "worker panic",
+						TaskId:        t.Id,
+						Status:        pb.Status_ERROR,
+						ErrorMessage:  "worker panic",
+						TraceMetadata: outCarrier,
+						DispatchTime:  t.DispatchTime,
 					}
 
 					select {
@@ -382,17 +530,20 @@ func (w *Worker) performBatchWork(tasks []*pb.Task) {
 
 			}()
 
-			ctx, cancel := context.WithCancel(w.stream.Context())
-			defer cancel()
-
-			task := domain.DeserializeFromProtobuf(t)
-
+			executionTime := time.Now()
 			if err := w.Processor.Process(ctx, task); err != nil {
 				logger.Errorf("failed to process task %s: %v", task.ID, err)
+
+				outCarrier := propagation.MapCarrier{}
+				otel.GetTextMapPropagator().Inject(ctx, outCarrier)
+
 				result := &pb.TaskResult{
-					TaskId:       t.Id,
-					Status:       pb.Status_ERROR,
-					ErrorMessage: err.Error(),
+					TaskId:        t.Id,
+					Status:        pb.Status_ERROR,
+					ErrorMessage:  err.Error(),
+					TraceMetadata: outCarrier,
+					DispatchTime:  t.DispatchTime,
+					ExecutionLag:  time.Since(executionTime).Seconds(),
 				}
 
 				select {
@@ -406,10 +557,16 @@ func (w *Worker) performBatchWork(tasks []*pb.Task) {
 				}
 			}
 
+			outCarrier := propagation.MapCarrier{}
+			otel.GetTextMapPropagator().Inject(ctx, outCarrier)
+
 			result := &pb.TaskResult{
-				TaskId:       t.Id,
-				Status:       pb.Status_OK,
-				ErrorMessage: "",
+				TaskId:        t.Id,
+				Status:        pb.Status_OK,
+				ErrorMessage:  "",
+				TraceMetadata: outCarrier,
+				DispatchTime:  t.DispatchTime,
+				ExecutionLag:  time.Since(executionTime).Seconds(),
 			}
 
 			select {
@@ -463,18 +620,34 @@ func (w *Worker) flushBatchTask() {
 	w.currentBatch = make([]*pb.TaskResult, 0)
 	w.mu.Unlock()
 
+	ctx, span := w.tracer.Start(context.Background(), "flush_batch_task")
+	span.SetAttributes(
+		attribute.Int("batch.size", len(batch)),
+		attribute.String("worker.id", w.ID),
+	)
+	defer span.End()
+
+	useLogger := w.Logger.WithContext(ctx).WithField("method", "flushBatchTask")
+
+	outCarrier := propagation.MapCarrier{}
+	otel.GetTextMapPropagator().Inject(ctx, outCarrier)
+
 	if err := w.stream.Send(&pb.ClientMessage{
 		Payload: &pb.ClientMessage_TaskResultBatch{
 			TaskResultBatch: &pb.TaskResultBatch{
-				WorkerId: w.ID,
-				Results:  batch,
+				WorkerId:      w.ID,
+				Results:       batch,
+				TraceMetadata: outCarrier,
 			},
 		},
 	}); err != nil {
-		w.Logger.Errorf("error flushing task batch: %v", err)
+		useLogger.Errorf("error flushing task batch: %v", err)
+		span.RecordError(err)
+		span.SetStatus(otelcodes.Error, err.Error())
 		return
 	}
 
+	useLogger.Info("flushed task batch")
 }
 
 // activeTaskHeartbeat runs as a continuous background goroutine. Its sole purpose
@@ -488,12 +661,15 @@ func (w *Worker) flushBatchTask() {
 func (w *Worker) activeTaskHeartbeat() {
 	ticker := time.NewTicker(w.ActiveWorkerHeartBeatTimeout)
 	w.wg.Go(func() {
+		useLogger := w.Logger.WithField("method", "activeTaskHeartbeat")
 
 		for {
 			select {
 			case <-w.quit:
+				useLogger.Info("stopping activeTaskHeartbeat")
 				return
 			case <-w.stream.Context().Done():
+				useLogger.Info("stream closed")
 				return
 			case <-ticker.C:
 				activeTasks := w.activeTasksSlice()
@@ -510,11 +686,11 @@ func (w *Worker) activeTaskHeartbeat() {
 						},
 					},
 				}); err != nil {
-					w.Logger.Errorf("failed to task heartbeat: %v", err)
+					useLogger.Errorf("failed to task heartbeat: %v", err)
 					return
 
 				}
-				w.Logger.Debugf("Sent task heartbeat to scheduler for %d tasks", len(activeTasks))
+				useLogger.Infof("Sent task heartbeat to scheduler for %d tasks", len(activeTasks))
 			}
 		}
 	})
