@@ -260,6 +260,21 @@ func (as *AugustaKMS) GetKeys(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 
 	status := r.URL.Query().Get("status")
+	if status != "" {
+		parsedStatus := KeyStatus(status)
+		if parsedStatus != Active && parsedStatus != Revoked && parsedStatus != Expired {
+			w.WriteHeader(http.StatusBadRequest)
+			response := APIResponse{
+				Status:  "error",
+				Error:   true,
+				Message: "invalid status value",
+				Data:    nil,
+			}
+			json.NewEncoder(w).Encode(response)
+			return
+		}
+	}
+
 	limit, page := utils.ParsePagination(r)
 
 	records, err := as.Storage.List(r.Context(), KeyStatus(status), page, limit)
