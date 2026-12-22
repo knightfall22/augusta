@@ -124,6 +124,10 @@ func TestGetPendingTask(t *testing.T) {
 	}
 	tsks := generateDummyTasks(opts)
 
+	for _, t := range tsks {
+		log.Printf("LOOK AT ME!!!!!!! %+v", t)
+	}
+
 	ctx := context.Background()
 	store := newMongoStore(t)
 
