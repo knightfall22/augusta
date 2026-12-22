@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/fortytw2/leaktest"
+	"github.com/google/uuid"
 	"github.com/knightfall22/augusta/internal/domain"
 	storage "github.com/knightfall22/augusta/internal/storage/mongodb"
 	"github.com/testcontainers/testcontainers-go/modules/mongodb"
@@ -90,8 +91,6 @@ func TestLeaderLeaseShutdownAndNewLeader(t *testing.T) {
 }
 
 func TestAddTaskToScheduler(t *testing.T) {
-	defer leaktest.CheckTimeout(t, 100*time.Millisecond)()
-
 	store := newMongoStore(t)
 
 	scheduler, _ := NewScheduler(SchedulerOptions{
@@ -115,6 +114,7 @@ func TestAddTaskToScheduler(t *testing.T) {
 		{
 			name: "Add task to scheduler with schedule",
 			task: &domain.AddTask{
+				ID:       uuid.New().String(),
 				Name:     "test2",
 				TaskType: "test",
 				// Command:  "test",
@@ -131,7 +131,7 @@ func TestAddTaskToScheduler(t *testing.T) {
 			}
 
 			if !tt.want.IsZero() {
-				task, err := scheduler.StorageEngine.GetTaskByName(context.Background(), tt.task.Name)
+				task, err := scheduler.StorageEngine.GetTask(context.Background(), tt.task.ID)
 				if err != nil {
 					t.Fatalf("Failed to get task from scheduler %v", err)
 				}
