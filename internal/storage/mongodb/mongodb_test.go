@@ -13,6 +13,7 @@ import (
 	pb "github.com/knightfall22/augusta/internal/api/v1"
 	"github.com/knightfall22/augusta/internal/domain"
 	"github.com/knightfall22/augusta/utils"
+	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/modules/mongodb"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
@@ -24,7 +25,14 @@ var (
 
 func TestMain(m *testing.M) {
 	ctx := context.Background()
-	mongoDBContainer, err := mongodb.Run(context.Background(), "mongo:9", mongodb.WithReplicaSet("rs0"))
+	mongoDBContainer, err := mongodb.Run(context.Background(), "mongo:9",
+		mongodb.WithReplicaSet("rs0"),
+		// Same workaround as the root package's TestMain: mongo:9 sets
+		// HOME=/data/db, so the module's rs.initiate mongosh exec writes lock
+		// files into /data/db while the entrypoint is still chowning it, which
+		// crashes the container. Keep mongosh state out of the data dir.
+		testcontainers.WithEnv(map[string]string{"HOME": "/tmp"}),
+	)
 
 	if err != nil {
 		log.Fatalf("cannot start mongoDB container %v", err)
