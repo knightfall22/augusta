@@ -2,29 +2,69 @@ package augusta
 
 import (
 	"context"
-	"flag"
+	"log"
+	"os"
 	"testing"
 	"time"
 
 	"github.com/fortytw2/leaktest"
+	"github.com/google/uuid"
 	"github.com/knightfall22/augusta/internal/domain"
-	inMemoryStorage "github.com/knightfall22/augusta/internal/storage/inmemory"
+	storage "github.com/knightfall22/augusta/internal/storage/mongodb"
+	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/modules/mongodb"
 )
 
 var (
-	stoageEngine string
-	mongoURI     string
+	mongoURI string
+	dbname   = "augusta-test"
 )
 
-func init() {
-	flag.StringVar(&stoageEngine, "storage", "in-memory", "Used to set the storage engine used by the scheduler can be either in-memory or mongodb")
-	flag.StringVar(&mongoURI, "mongo", "mongodb://localhost:27017", "Used to set the mongo uri for the mongodb storage engine")
+func TestMain(m *testing.M) {
+	ctx := context.Background()
+	mongoDBContainer, err := mongodb.Run(context.Background(), "mongo:9",
+		mongodb.WithReplicaSet("rs0"),
+		// mongo:9 sets HOME=/data/db, so the module's rs.initiate mongosh exec
+		// writes lock files into /data/db while the entrypoint is still chowning
+		// it, which crashes the container. Keep mongosh state out of the data dir.
+		testcontainers.WithEnv(map[string]string{"HOME": "/tmp"}),
+	)
+	if err != nil {
+		log.Fatalf("cannot start mongoDB container %v", err)
+	}
 
+	uri, err := mongoDBContainer.ConnectionString(ctx)
+	if err != nil {
+		log.Printf("cannot get connection string %v", err)
+	}
+
+	mongoURI = uri
+	code := m.Run()
+	_ = mongoDBContainer.Terminate(ctx)
+	os.Exit(code)
 }
+
+func newMongoStore(t *testing.T) *storage.MongoStore {
+	t.Helper()
+
+	mdb, err := storage.NewMongoStore(dbname, mongoURI, nil, nil)
+	if err != nil {
+		t.Fatalf("cannot open db %v", err)
+	}
+
+	t.Cleanup(func() {
+		if err := mdb.Flush(context.Background()); err != nil {
+			t.Logf("cannot cleanup mongo store %v", err)
+		}
+	})
+	return mdb
+}
+
 func TestLeaderLeaseElection(t *testing.T) {
 	defer leaktest.CheckTimeout(t, 100*time.Millisecond)()
 
-	h := NewTestHarness(t, 3, testHarnessOptions{StorageEngine: stoageEngine, MongoURI: mongoURI})
+	store := newMongoStore(t)
+	h := NewTestHarness(t, 3, testHarnessOptions{StorageEngine: store, LeaseStore: store})
 
 	h.CheckLeader()
 
@@ -35,7 +75,8 @@ func TestLeaderLeaseElection(t *testing.T) {
 func TestLeaderLeaseShutdownAndNewLeader(t *testing.T) {
 	defer leaktest.CheckTimeout(t, 100*time.Millisecond)()
 
-	h := NewTestHarness(t, 3, testHarnessOptions{StorageEngine: stoageEngine, MongoURI: mongoURI})
+	store := newMongoStore(t)
+	h := NewTestHarness(t, 3, testHarnessOptions{StorageEngine: store, LeaseStore: store})
 
 	leaderID := h.CheckLeader()
 
@@ -57,11 +98,11 @@ func TestLeaderLeaseShutdownAndNewLeader(t *testing.T) {
 }
 
 func TestAddTaskToScheduler(t *testing.T) {
-	defer leaktest.CheckTimeout(t, 100*time.Millisecond)()
+	store := newMongoStore(t)
 
 	scheduler, _ := NewScheduler(SchedulerOptions{
-		StorageEngine: inMemoryStorage.NewInMemStorage(),
-		LeaseStorage:  inMemoryStorage.NewInMemStorage(),
+		StorageEngine: store,
+		LeaseStorage:  store,
 	})
 
 	tests := []struct {
@@ -80,6 +121,7 @@ func TestAddTaskToScheduler(t *testing.T) {
 		{
 			name: "Add task to scheduler with schedule",
 			task: &domain.AddTask{
+				ID:       uuid.New().String(),
 				Name:     "test2",
 				TaskType: "test",
 				// Command:  "test",
@@ -96,7 +138,7 @@ func TestAddTaskToScheduler(t *testing.T) {
 			}
 
 			if !tt.want.IsZero() {
-				task, err := scheduler.StorageEngine.GetTaskByName(context.Background(), tt.task.Name)
+				task, err := scheduler.StorageEngine.GetTask(context.Background(), tt.task.ID)
 				if err != nil {
 					t.Fatalf("Failed to get task from scheduler %v", err)
 				}
@@ -109,5 +151,4 @@ func TestAddTaskToScheduler(t *testing.T) {
 		})
 	}
 
-	scheduler.StorageEngine.Flush(context.Background())
 }

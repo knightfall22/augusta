@@ -2,17 +2,25 @@ package augusta
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	crand "crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"fmt"
 	"log"
+	"math/big"
 	"math/rand"
+	"net"
+	"os"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/knightfall22/augusta/config"
 	"github.com/knightfall22/augusta/internal"
 	"github.com/knightfall22/augusta/internal/domain"
-	inMemoryStorage "github.com/knightfall22/augusta/internal/storage/inmemory"
-	mongoStorage "github.com/knightfall22/augusta/internal/storage/mongodb"
 	"github.com/sirupsen/logrus"
 )
 
@@ -27,40 +35,29 @@ type TestHarness struct {
 }
 
 type testHarnessOptions struct {
-	StorageEngine     string
-	MongoURI          string
+	StorageEngine     internal.StorageEngine
+	LeaseStore        internal.LeaseStorage
 	DispatcherTimeout int
+
+	// Certs enables mTLS on every scheduler's gRPC server when non-nil.
+	Certs *tls.Config
 }
 
-func NewTestHarness(t *testing.T, n int, opt testHarnessOptions) *TestHarness {
+func NewTestHarness(t *testing.T, n int, opts testHarnessOptions) *TestHarness {
 	schedulers := make([]*Scheduler, n)
-
-	var se internal.StorageEngine
-	var le internal.LeaseStorage
-	if opt.StorageEngine == "mongodb" {
-		store, err := mongoStorage.NewMongoStore("augusta", opt.MongoURI, nil, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		se = store
-		le = store
-	} else {
-		store := inMemoryStorage.NewInMemStorage()
-		le = store
-		se = store
-	}
 
 	logger := logrus.New()
 	logger.SetFormatter(&logrus.JSONFormatter{})
 	for id := range n {
 		schedulers[id], _ = NewScheduler(SchedulerOptions{
 			ID:            fmt.Sprintf("%d", id),
-			StorageEngine: se,
-			LeaseStorage:  le,
+			StorageEngine: opts.StorageEngine,
+			LeaseStorage:  opts.LeaseStore,
 			LeaseDuration: 10,
 			// Logger:            logger,
 			GRPCPort:          50051 + id + 1,
-			DispatcherTimeout: opt.DispatcherTimeout,
+			DispatcherTimeout: opts.DispatcherTimeout,
+			Certs:             opts.Certs,
 		})
 	}
 
@@ -186,6 +183,9 @@ type workerTestOptions struct {
 	ActiveWorkerHeartBeatTimeout time.Duration
 	SchedulerAddr                string
 	Processor                    Processor
+
+	// Certs enables mTLS from every worker to the scheduler when non-nil.
+	Certs *tls.Config
 }
 
 func NewWorkerTestHarness(t *testing.T, n int, opt workerTestOptions) *WorkerTestHarness {
@@ -200,6 +200,7 @@ func NewWorkerTestHarness(t *testing.T, n int, opt workerTestOptions) *WorkerTes
 			ActiveWorkerHeartBeatTimeout: opt.ActiveWorkerHeartBeatTimeout,
 			SchedulerAddr:                opt.SchedulerAddr,
 			Processor:                    opt.Processor,
+			Certs:                        opt.Certs,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -220,22 +221,42 @@ func NewWorkerTestHarness(t *testing.T, n int, opt workerTestOptions) *WorkerTes
 	}
 }
 
-func (wth *WorkerTestHarness) CompareActiveTasks(ids []string) {
-	allActiveTasks := make(map[string]struct{})
-	for _, w := range wth.workers {
-		for _, t := range w.activeTasksSlice() {
-			if _, ok := allActiveTasks[t]; !ok {
-				allActiveTasks[t] = struct{}{}
-				continue
-			}
-			wth.t.Fatal("Duplicate task found")
-		}
-	}
+// CompareActiveTasks waits up to timeout for every task in ids to have been
+// active on a worker, and fails if a task is ever active on two workers at
+// once. The dispatcher polls the store on a fixed interval, so when a task
+// reaches a worker depends on where that interval was when the task was added;
+// a single check at a fixed time is flaky.
+func (wth *WorkerTestHarness) CompareActiveTasks(ids []string, timeout time.Duration) {
+	wth.t.Helper()
 
-	for _, id := range ids {
-		if _, ok := allActiveTasks[id]; !ok {
-			wth.t.Fatal("Task not found")
+	seen := make(map[string]struct{})
+	deadline := time.Now().Add(timeout)
+	for {
+		activeNow := make(map[string]struct{})
+		for _, w := range wth.workers {
+			for _, t := range w.activeTasksSlice() {
+				if _, ok := activeNow[t]; ok {
+					wth.t.Fatalf("Duplicate task found: %s", t)
+				}
+				activeNow[t] = struct{}{}
+				seen[t] = struct{}{}
+			}
 		}
+
+		var missing []string
+		for _, id := range ids {
+			if _, ok := seen[id]; !ok {
+				missing = append(missing, id)
+			}
+		}
+		if len(missing) == 0 {
+			return
+		}
+
+		if time.Now().After(deadline) {
+			wth.t.Fatalf("Tasks not active after %v: %v", timeout, missing)
+		}
+		sleepMs(50)
 	}
 }
 
@@ -272,4 +293,123 @@ func (p *SlowProcessor) Process(ctx context.Context, task *domain.Task) error {
 
 func (p *SlowProcessor) Close() {
 	close(p.close)
+}
+
+// requireCerts skips the test when the PKI from `make gencert` is missing.
+func requireCerts(t *testing.T) {
+	t.Helper()
+
+	for _, f := range []string{
+		config.CAFile,
+		config.ServerCertFile,
+		config.ServerKeyFile,
+		config.ClientCertFile,
+		config.ClientKeyFile,
+	} {
+		if _, err := os.Stat(f); err != nil {
+			t.Skipf("Missing %s, run `make gencert`: %v", f, err)
+		}
+	}
+}
+
+// schedulerTLS loads the scheduler's mTLS config from the existing PKI.
+func schedulerTLS(t *testing.T) *tls.Config {
+	t.Helper()
+	requireCerts(t)
+
+	tlsConf, err := config.SetupTLSConfig(config.TLSConfig{
+		CertFile: config.ServerCertFile,
+		KeyFile:  config.ServerKeyFile,
+		CAFile:   config.CAFile,
+		Server:   true,
+	})
+	if err != nil {
+		t.Fatalf("Failed to set up scheduler TLS config: %v", err)
+	}
+	return tlsConf
+}
+
+// workerTLS loads the worker's mTLS config from the existing PKI.
+func workerTLS(t *testing.T) *tls.Config {
+	t.Helper()
+	requireCerts(t)
+
+	tlsConf, err := config.SetupTLSConfig(config.TLSConfig{
+		CertFile: config.ClientCertFile,
+		KeyFile:  config.ClientKeyFile,
+		CAFile:   config.CAFile,
+	})
+	if err != nil {
+		t.Fatalf("Failed to set up worker TLS config: %v", err)
+	}
+	return tlsConf
+}
+
+// foreignCredentials returns a self-signed client certificate that the Augusta
+// CA never issued, and a pool trusting only that certificate.
+func foreignCredentials(t *testing.T) (tls.Certificate, *x509.CertPool) {
+	t.Helper()
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), crand.Reader)
+	if err != nil {
+		t.Fatalf("Failed to generate foreign key: %v", err)
+	}
+
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "foreign-worker"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+
+	der, err := x509.CreateCertificate(crand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("Failed to create foreign certificate: %v", err)
+	}
+
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("Failed to parse foreign certificate: %v", err)
+	}
+
+	pool := x509.NewCertPool()
+	pool.AddCert(cert)
+
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, pool
+}
+
+// loopbackAddr turns a listener address such as "[::]:50052" into
+// "127.0.0.1:50052", which the server certificate covers.
+func loopbackAddr(t *testing.T, addr string) string {
+	t.Helper()
+
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		t.Fatalf("Failed to parse address %q: %v", addr, err)
+	}
+	return net.JoinHostPort("127.0.0.1", port)
+}
+
+// startSecureScheduler starts a single mTLS scheduler on store and returns its
+// harness and an address covered by its certificate. The caller must stop the
+// harness.
+func startSecureScheduler(t *testing.T, store interface {
+	internal.StorageEngine
+	internal.LeaseStorage
+}) (*TestHarness, string) {
+	t.Helper()
+
+	h := NewTestHarness(t, 1, testHarnessOptions{
+		StorageEngine: store,
+		LeaseStore:    store,
+		Certs:         schedulerTLS(t),
+	})
+
+	leaderID := h.CheckLeader()
+	_, addr := h.Report(leaderID)
+	return h, loopbackAddr(t, addr)
 }

@@ -377,9 +377,7 @@ func (p *Dispatcher) dispatchListener(workerID string) {
 	useLogger.Infof("beginning listener for sending tasks to worker: %s", workerID)
 	p.wg.Go(func() {
 		defer func() {
-
 			p.activeWorkerCount.Add(context.Background(), -1)
-
 		}()
 		for {
 			select {
@@ -449,7 +447,6 @@ func (p *Dispatcher) ConnectSession(stream pb.SchedulerService_ConnectSessionSer
 			if err := stream.Send(&pb.ServerMessage{
 				Payload: &pb.ServerMessage_Ack{},
 			}); err != nil {
-
 				p.logger.Errorf("failed to send ack: %v", err)
 				return err
 			}

@@ -1,154 +1,93 @@
+// Command scheduler runs an Augusta scheduler node.
+//
+// It is configured entirely through environment variables: AUGUSTA_SCHEDULER_*
+// (see config.LoadScheduler) and the standard OTEL_* variables (see package
+// internal/telemetry).
 package main
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"log"
 	"os"
 	"os/signal"
-	"sync"
 	"syscall"
 	"time"
 
+	"github.com/joho/godotenv"
 	"github.com/knightfall22/augusta"
+	"github.com/knightfall22/augusta/config"
 	mongoStorage "github.com/knightfall22/augusta/internal/storage/mongodb"
-	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp"
-	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
-	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
-	"go.opentelemetry.io/otel/log/global"
-	"go.opentelemetry.io/otel/propagation"
-	sdklog "go.opentelemetry.io/otel/sdk/log"
-	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
-	sdkresource "go.opentelemetry.io/otel/sdk/resource"
-	sdktrace "go.opentelemetry.io/otel/sdk/trace"
-	semconv "go.opentelemetry.io/otel/semconv/v1.24.0"
+	"github.com/knightfall22/augusta/internal/telemetry"
+	kmsStore "github.com/knightfall22/augusta/kms/store"
 )
 
-var (
-	resource          *sdkresource.Resource
-	initResourcesOnce sync.Once
-)
-
-func initResource(ctx context.Context) *sdkresource.Resource {
-	initResourcesOnce.Do(func() {
-		extraResources, _ := sdkresource.New(
-			ctx,
-			sdkresource.WithAttributes(
-				semconv.ServiceName("augusta-scheduler"),
-			),
-			sdkresource.WithOS(),
-			sdkresource.WithProcess(),
-			sdkresource.WithContainer(),
-			sdkresource.WithHost(),
-		)
-		resource, _ = sdkresource.Merge(
-			sdkresource.Default(),
-			extraResources,
-		)
-	})
-	return resource
-}
-
-func initLoggerProvider() *sdklog.LoggerProvider {
-	ctx := context.Background()
-
-	logExporter, err := otlploghttp.New(ctx, otlploghttp.WithInsecure())
-	if err != nil {
-		return nil
-	}
-
-	loggerProvider := sdklog.NewLoggerProvider(
-		sdklog.WithProcessor(sdklog.NewBatchProcessor(logExporter)),
-		sdklog.WithResource(initResource(ctx)),
-	)
-	global.SetLoggerProvider(loggerProvider)
-
-	return loggerProvider
-}
-
-func initTracerProvider(ctx context.Context) *sdktrace.TracerProvider {
-	exporter, err := otlptracehttp.New(ctx, otlptracehttp.WithInsecure())
-	if err != nil {
-		// logger.Error(fmt.Sprintf("new otlp trace http exporter failed: %v", err))
-		log.Panicf("new otlp trace http exporter failed: %v", err)
-	}
-	tp := sdktrace.NewTracerProvider(
-		sdktrace.WithBatcher(exporter),
-		sdktrace.WithResource(initResource(ctx)),
-	)
-	otel.SetTracerProvider(tp)
-	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}))
-	return tp
-}
-
-func initMeterProvider() *sdkmetric.MeterProvider {
-	ctx := context.Background()
-
-	exporter, err := otlpmetrichttp.New(ctx, otlpmetrichttp.WithInsecure())
-	if err != nil {
-		log.Panicf("new otlp metric http exporter failed: %v", err)
-	}
-
-	mp := sdkmetric.NewMeterProvider(
-		sdkmetric.WithReader(sdkmetric.NewPeriodicReader(exporter)),
-		sdkmetric.WithResource(initResource(ctx)),
-	)
-	otel.SetMeterProvider(mp)
-	return mp
-}
-
-// Todo: Change to use .env file
 func main() {
 	ctx := context.Background()
 
-	tp := initTracerProvider(ctx)
-	defer tp.Shutdown(ctx)
+	// Load .env for local runs. It never overrides variables that are already
+	// set, and deployments provide real environment variables instead.
+	if err := godotenv.Load(); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		log.Fatalf("Failed to load .env: %v", err)
+	}
 
-	loggerProvider := initLoggerProvider()
-	defer loggerProvider.Shutdown(ctx)
-
-	mp := initMeterProvider()
-	defer mp.Shutdown(ctx)
-
-	dbName := "augusta"
-	uri := "mongodb+srv://viktorhadrian066_db_user:348HStKudVJbgJC@augusta.n3qffzj.mongodb.net/?appName=Augusta"
-	store, err := mongoStorage.NewMongoStore(dbName, uri, tp, loggerProvider)
+	cfg, err := config.LoadScheduler()
 	if err != nil {
-		panic(err)
+		log.Fatal(err)
+	}
+	if cfg.TLS == nil {
+		log.Print("WARNING: AUGUSTA_SCHEDULER_TLS_* not set, workers connect over plaintext gRPC")
+	}
+
+	providers, err := telemetry.Setup(ctx, "augusta-scheduler")
+	if err != nil {
+		log.Fatalf("Failed to set up telemetry: %v", err)
+	}
+	defer providers.Shutdown(ctx)
+
+	store, err := mongoStorage.NewMongoStore(cfg.MongoDB, cfg.MongoURI, providers.TracerProvider, providers.LoggerProvider)
+	if err != nil {
+		log.Fatalf("Failed to connect to task store: %v", err)
+	}
+
+	keyStore, err := kmsStore.NewMongoStore(cfg.KMSMongoDB, cfg.KMSMongoURI)
+	if err != nil {
+		log.Fatalf("Failed to connect to key store: %v", err)
 	}
 
 	scheduler, err := augusta.NewScheduler(augusta.SchedulerOptions{
-		GRPCPort:          50051,
-		StorageEngine:     store,
-		LeaseStorage:      store,
-		LeaseDuration:     5,
-		DispatcherTimeout: 5,
-		Logger:            loggerProvider,
-		TracerProvider:    tp,
-		MeterProvider:     mp,
+		ID:                  cfg.ID,
+		GRPCPort:            cfg.GRPCPort,
+		StorageEngine:       store,
+		LeaseStorage:        store,
+		LeaseDuration:       int(cfg.LeaseDuration / time.Second),
+		DispatcherTimeout:   int(cfg.DispatcherTimeout / time.Second),
+		FaultyWorkerTimeout: cfg.FaultyWorkerTimeout,
+		Logger:              providers.LoggerProvider,
+		TracerProvider:      providers.TracerProvider,
+		MeterProvider:       providers.MeterProvider,
+		Certs:               cfg.TLS,
 	})
-
 	if err != nil {
-		panic(err)
+		log.Fatalf("Failed to create scheduler: %v", err)
 	}
 
 	schedulerServer := augusta.NewSchedulerServer(
-		"127.0.0.1:8080",
+		cfg.HTTPAddr,
 		scheduler,
-		loggerProvider,
-		tp,
-		mp,
+		providers.LoggerProvider,
+		providers.TracerProvider,
+		providers.MeterProvider,
+		cfg.APIAuth,
+		keyStore,
 	)
 
 	if err := schedulerServer.Start(); err != nil {
-		panic(err)
+		log.Fatalf("Failed to start scheduler server: %v", err)
 	}
 
-	//Note: this is not a blocking call and will return immediately
-	//ensure you have a to prevent the program from exiting
-
 	quit := make(chan os.Signal, 1)
-
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	<-quit
 	schedulerServer.Stop()

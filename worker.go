@@ -2,6 +2,7 @@ package augusta
 
 import (
 	"context"
+	"crypto/tls"
 	"io"
 	"sync"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 )
 
@@ -128,6 +130,7 @@ type WorkerOpts struct {
 	Processor                    Processor
 	Logger                       logOtel.LoggerProvider
 	TracerProvider               trace.TracerProvider
+	Certs                        *tls.Config // enables mTLS to the scheduler when non-nil
 }
 
 func NewWorker(opts WorkerOpts) (*Worker, error) {
@@ -135,8 +138,16 @@ func NewWorker(opts WorkerOpts) (*Worker, error) {
 	// logger := logrus.New()
 	// logger.SetFormatter(logrus.StandardLogger().Formatter)
 
-	grpcOpts := []grpc.DialOption{
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	var grpcOpts []grpc.DialOption
+	if opts.Certs != nil {
+		creds := credentials.NewTLS(opts.Certs)
+		grpcOpts = []grpc.DialOption{
+			grpc.WithTransportCredentials(creds),
+		}
+	} else {
+		grpcOpts = []grpc.DialOption{
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+		}
 	}
 
 	logger := logrus.New()
@@ -466,7 +477,6 @@ func (w *Worker) sendTaskResult(taskResult *sendTaskResult) error {
 // This allows the background 'batchProcessor' loop to aggregate them and send them
 // to the Control Plane in large, network-efficient chunks.
 func (w *Worker) performBatchWork(tasks []*pb.Task) {
-
 	for _, t := range tasks {
 		w.mu.Lock()
 		w.active_tasks[t.Id] = struct{}{}
@@ -711,8 +721,8 @@ func (w *Worker) activeTasksSlice() []string {
 
 func (w *Worker) Close() {
 	close(w.quit)
-	close(w.resultCh)
 	w.conn.Close()
 	w.wg.Wait()
+	close(w.resultCh)
 	w.Logger.Info("worker closed")
 }

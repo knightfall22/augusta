@@ -160,13 +160,12 @@ func (m *MongoStore) GetPendingTasks(ctx context.Context) ([]*domain.Task, error
 	filter := bson.M{
 		"disabled": false,
 		"status":   "pending",
-		"$or": []bson.M{
-			{"next_run_at": bson.M{"$lt": time.Now().UTC().Add(10 * time.Second)}},
-			{"next_run_at": bson.M{"$gt": time.Now().UTC().Add(10 * time.Second)}},
-		},
+		//Todo: don't hardcode this
+		"next_run_at": bson.M{"$lte": time.Now().UTC().Add(10 * time.Second)},
 	}
 
-	cursor, err := m.tasks.Find(ctx, filter, options.Find().SetLimit(100))
+	cursor, err := m.tasks.Find(ctx, filter, options.Find().
+		SetLimit(100).SetSort(bson.D{{Key: "next_run_at", Value: 1}}))
 	if err != nil {
 		return nil, err
 	}
@@ -290,8 +289,15 @@ func (m *MongoStore) GetLeaseExpiredTasks(ctx context.Context) error {
 	return nil
 }
 
-func (m *MongoStore) ExtendTaskLease(ctx context.Context, taskID []string) error {
-	filter := bson.M{"_id": bson.M{"$in": taskID}}
+func (m *MongoStore) ExtendTaskLease(ctx context.Context, taskIDs []string) error {
+	if len(taskIDs) == 0 {
+		return nil
+	}
+
+	filter := bson.M{
+		"_id":    bson.M{"$in": taskIDs},
+		"status": bson.M{"$in": []string{"queued", "running"}},
+	}
 	update := bson.M{"$set": bson.M{
 		"visibility_timeout": time.Now().UTC().Add(internal.DefaultWorkerLeaseDuration),
 		"status":             "running",
@@ -448,7 +454,8 @@ func (m *MongoStore) AquireLease(ctx context.Context, lease *domain.Lease) error
 		"expires_at":   lease.ExpiresAt,
 	}}
 
-	err := m.lease.FindOneAndUpdate(ctx, filter, update, options.FindOneAndUpdate().SetUpsert(true)).Err()
+	err := m.lease.FindOneAndUpdate(ctx, filter, update, options.FindOneAndUpdate().
+		SetUpsert(true).SetReturnDocument(options.After)).Err()
 	if err != nil {
 		return err
 	}

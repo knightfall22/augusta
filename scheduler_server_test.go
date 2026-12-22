@@ -11,35 +11,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/knightfall22/augusta/internal"
 	"github.com/knightfall22/augusta/internal/domain"
-	inMemoryStorage "github.com/knightfall22/augusta/internal/storage/inmemory"
-	mongoStorage "github.com/knightfall22/augusta/internal/storage/mongodb"
 	"github.com/sirupsen/logrus"
 )
 
-func setup(t *testing.T) internal.StorageEngine {
-	var store internal.StorageEngine
-	if stoageEngine == "mongodb" {
-		se, err := mongoStorage.NewMongoStore("augusta-test", mongoURI, nil, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		store = se
-
-	} else {
-		se := inMemoryStorage.NewInMemStorage()
-
-		store = se
-	}
-
-	return store
-}
-
 func TestAddTask(t *testing.T) {
-	store := setup(t)
-	defer store.Flush(context.Background())
+	store := newMongoStore(t)
 
 	tests := []struct {
 		name           string
@@ -105,15 +82,15 @@ func TestAddTask(t *testing.T) {
 			logger := logrus.New()
 			logger.SetOutput(io.Discard)
 
-			sched := &Scheduler{
+			sched, err := NewScheduler(SchedulerOptions{
 				StorageEngine: store,
-				Logger:        logrus.NewEntry(logger),
+				LeaseStorage:  store,
+			})
+			if err != nil {
+				t.Fatalf("cannot start scheduler %v", err)
 			}
 
-			server := &SchedulerServer{
-				Scheduler: sched,
-				logger:    logger,
-			}
+			server := NewSchedulerServer(":8080", sched, nil, nil, nil, false, nil)
 
 			req := httptest.NewRequest(http.MethodPost, "/tasks", bytes.NewBufferString(tt.payload))
 			req.Header.Set("Content-Type", "application/json")
@@ -145,8 +122,7 @@ func TestAddTask(t *testing.T) {
 }
 
 func TestGetTask(t *testing.T) {
-	store := setup(t)
-	defer store.Flush(context.Background())
+	store := newMongoStore(t)
 
 	validTask := &domain.Task{
 		ID:       "123e4567-e89b-12d3-a456-426614174000",
@@ -186,15 +162,15 @@ func TestGetTask(t *testing.T) {
 			logger := logrus.New()
 			logger.SetOutput(io.Discard)
 
-			sched := &Scheduler{
+			sched, err := NewScheduler(SchedulerOptions{
 				StorageEngine: store,
-				Logger:        logrus.NewEntry(logger),
+				LeaseStorage:  store,
+			})
+			if err != nil {
+				t.Fatalf("cannot start scheduler %v", err)
 			}
 
-			server := &SchedulerServer{
-				Scheduler: sched,
-				logger:    logger,
-			}
+			server := NewSchedulerServer(":8080", sched, nil, nil, nil, false, nil)
 
 			req := httptest.NewRequest(http.MethodGet, "/tasks/"+tt.taskID, nil)
 			req.SetPathValue("id", tt.taskID)
@@ -226,8 +202,7 @@ func TestGetTask(t *testing.T) {
 }
 
 func TestDeleteTask(t *testing.T) {
-	store := setup(t)
-	defer store.Flush(context.Background())
+	store := newMongoStore(t)
 
 	validTask := &domain.Task{
 		ID:   "123e4567-e89b-12d3-a456-426614174000",
@@ -252,18 +227,15 @@ func TestDeleteTask(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			_ = store.AddTask(context.Background(), validTask)
 
-			logger := logrus.New()
-			logger.SetOutput(io.Discard)
-
-			sched := &Scheduler{
+			sched, err := NewScheduler(SchedulerOptions{
 				StorageEngine: store,
-				Logger:        logrus.NewEntry(logger),
+				LeaseStorage:  store,
+			})
+			if err != nil {
+				t.Fatalf("cannot start scheduler %v", err)
 			}
 
-			server := &SchedulerServer{
-				Scheduler: sched,
-				logger:    logger,
-			}
+			server := NewSchedulerServer(":8080", sched, nil, nil, nil, false, nil)
 
 			req := httptest.NewRequest(http.MethodDelete, "/tasks/"+tt.taskID, nil)
 			req.SetPathValue("id", tt.taskID)
@@ -298,8 +270,7 @@ func TestDeleteTask(t *testing.T) {
 }
 
 func TestDisableTask(t *testing.T) {
-	store := setup(t)
-	defer store.Flush(context.Background())
+	store := newMongoStore(t)
 
 	validTask := &domain.Task{
 		ID:   "123e4567-e89b-12d3-a456-426614174000",
@@ -327,15 +298,15 @@ func TestDisableTask(t *testing.T) {
 			logger := logrus.New()
 			logger.SetOutput(io.Discard)
 
-			sched := &Scheduler{
+			sched, err := NewScheduler(SchedulerOptions{
 				StorageEngine: store,
-				Logger:        logrus.NewEntry(logger),
+				LeaseStorage:  store,
+			})
+			if err != nil {
+				t.Fatalf("cannot start scheduler %v", err)
 			}
 
-			server := &SchedulerServer{
-				Scheduler: sched,
-				logger:    logger,
-			}
+			server := NewSchedulerServer(":8080", sched, nil, nil, nil, false, nil)
 
 			req := httptest.NewRequest(http.MethodDelete, "/tasks/"+tt.taskID+"/disable", nil)
 			req.SetPathValue("id", tt.taskID)
@@ -370,8 +341,7 @@ func TestDisableTask(t *testing.T) {
 	}
 }
 func TestEnableTask(t *testing.T) {
-	store := setup(t)
-	defer store.Flush(context.Background())
+	store := newMongoStore(t)
 
 	validTask := &domain.Task{
 		ID:       "123e4567-e89b-12d3-a456-426614174000",
@@ -397,18 +367,15 @@ func TestEnableTask(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			_ = store.AddTask(context.Background(), validTask)
 
-			logger := logrus.New()
-			logger.SetOutput(io.Discard)
-
-			sched := &Scheduler{
+			sched, err := NewScheduler(SchedulerOptions{
 				StorageEngine: store,
-				Logger:        logrus.NewEntry(logger),
+				LeaseStorage:  store,
+			})
+			if err != nil {
+				t.Fatalf("cannot start scheduler %v", err)
 			}
 
-			server := &SchedulerServer{
-				Scheduler: sched,
-				logger:    logger,
-			}
+			server := NewSchedulerServer(":8080", sched, nil, nil, nil, false, nil)
 
 			req := httptest.NewRequest(http.MethodPatch, "/tasks/"+tt.taskID+"/enable", nil)
 			req.SetPathValue("id", tt.taskID)

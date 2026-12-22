@@ -2,3 +2,7 @@ observability
 tracing_docs.md
 distributed_tracing_guide.md
 scripts
+.env
+mtls_guide.md
+ci_plan.md
+test.log
