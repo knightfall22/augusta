@@ -92,18 +92,11 @@ jobs:
           - name: scheduler
             file: Dockerfile
             cmd: ./cmd/scheduler
-            publish: true
           - name: kms
             file: Dockerfile
             cmd: ./kms/cmd
-            publish: true
-          # Built on every run so the example doesn't go stale; never pushed.
-          - name: worker-example
-            file: cmd/worker/Dockerfile
-            cmd: ""
-            publish: false
     env:
-      PUSH: ${{ matrix.publish && github.event_name != 'pull_request' }}
+      PUSH: ${{ github.event_name != 'pull_request' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -137,7 +130,7 @@ jobs:
         with:
           context: .
           file: ${{ matrix.file }}
-          build-args: ${{ matrix.cmd != '' && format('CMD={0}', matrix.cmd) || '' }}
+          build-args: CMD=${{ matrix.cmd }}
           platforms: linux/amd64,linux/arm64
           push: ${{ env.PUSH == 'true' }}
           tags: ${{ steps.meta.outputs.tags }}

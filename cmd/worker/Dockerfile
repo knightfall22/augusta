@@ -15,7 +15,7 @@
 # so a multi-platform build such as --platform linux/amd64,linux/arm64 needs no
 # CPU emulation. Requires BuildKit (`docker buildx`), which sets these
 # automatically; the deprecated legacy builder fails on --platform=$BUILDPLATFORM.
-FROM --platform=$BUILDPLATFORM golang:1.26 AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.5 AS build
 ARG TARGETOS
 ARG TARGETARCH
 WORKDIR /src
