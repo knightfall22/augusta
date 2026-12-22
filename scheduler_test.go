@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/knightfall22/augusta/internal/domain"
 	storage "github.com/knightfall22/augusta/internal/storage/mongodb"
+	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/modules/mongodb"
 )
 
@@ -23,6 +24,10 @@ func TestMain(m *testing.M) {
 	ctx := context.Background()
 	mongoDBContainer, err := mongodb.Run(context.Background(), "mongo:9",
 		mongodb.WithReplicaSet("rs0"),
+		// mongo:9 sets HOME=/data/db, so the module's rs.initiate mongosh exec
+		// writes lock files into /data/db while the entrypoint is still chowning
+		// it, which crashes the container. Keep mongosh state out of the data dir.
+		testcontainers.WithEnv(map[string]string{"HOME": "/tmp"}),
 	)
 	if err != nil {
 		log.Fatalf("cannot start mongoDB container %v", err)
