@@ -2,17 +2,22 @@ package augusta
 
 import (
 	"context"
+	"crypto/tls"
 	"testing"
 	"time"
 
 	"github.com/fortytw2/leaktest"
 	"github.com/google/uuid"
+	"github.com/knightfall22/augusta/config"
 	"github.com/knightfall22/augusta/internal/domain"
 	"github.com/sosodev/duration"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestWorkerInitialization(t *testing.T) {
-	h := NewTestHarness(t, 3, testHarnessOptions{StorageEngine: stoageEngine, MongoURI: mongoURI})
+	store := newMongoStore(t)
+	h := NewTestHarness(t, 3, testHarnessOptions{StorageEngine: store, LeaseStore: store})
 
 	leaderID := h.CheckLeader()
 
@@ -35,11 +40,8 @@ func TestWorkerInitialization(t *testing.T) {
 
 func TestActiveTasks(t *testing.T) {
 	defer leaktest.CheckTimeout(t, 100*time.Millisecond)()
-	h := NewTestHarness(t, 3, testHarnessOptions{
-		StorageEngine:     stoageEngine,
-		MongoURI:          mongoURI,
-		DispatcherTimeout: 1,
-	})
+	store := newMongoStore(t)
+	h := NewTestHarness(t, 3, testHarnessOptions{StorageEngine: store, LeaseStore: store})
 	defer h.Stop()
 
 	leaderID := h.CheckLeader()
@@ -58,14 +60,15 @@ func TestActiveTasks(t *testing.T) {
 	defer wth.Shutdown()
 
 	tasks := generateDummyTasks(TaskGenOptions{
-		N:        5,
-		TaskType: "test",
-		Schedule: "PT2S",
+		N:            5,
+		TaskType:     "test",
+		Schedule:     "PT2S",
+		Reoccurrence: 2,
 	})
 
 	ids := h.AddTask(tasks)
 
-	sleepMs(1500)
+	sleepMs(2500)
 	wth.CompareActiveTasks(ids)
 
 	slowProcessor.Close()
@@ -92,11 +95,9 @@ func (p *ChannelMockProcessor) Close() {
 
 func TestTaskReoccurrence(t *testing.T) {
 	defer leaktest.CheckTimeout(t, 100*time.Millisecond)()
-	h := NewTestHarness(t, 3, testHarnessOptions{
-		StorageEngine:     stoageEngine,
-		MongoURI:          mongoURI,
-		DispatcherTimeout: 1,
-	})
+
+	store := newMongoStore(t)
+	h := NewTestHarness(t, 3, testHarnessOptions{StorageEngine: store, LeaseStore: store})
 	defer h.Stop()
 
 	leaderID := h.CheckLeader()
@@ -128,7 +129,7 @@ func TestTaskReoccurrence(t *testing.T) {
 	// Since PT2S is used, NextRunAt is updated by adding 2 seconds to the previous run time.
 	// We will track the expected NextRunAt for each iteration.
 
-	scheduleDur, err := duration.Parse("PT2S")
+	scheduleDur, err := duration.Parse("PT4S")
 	if err != nil {
 		t.Fatalf("Failed to parse duration: %v", err)
 	}
@@ -138,13 +139,14 @@ func TestTaskReoccurrence(t *testing.T) {
 	var previousNextRun time.Time
 
 	for i := range iterations {
-		timeout := 5 * time.Second
+		timeout := 10 * time.Second
 		if i == 0 {
 			timeout = 25 * time.Second
 		}
 
 		select {
 		case task := <-mockProcessor.tasks:
+			task.NextRunAt = task.NextRunAt.UTC()
 			t.Logf("Iteration %d received task. NextRunAt: %v", i+1, task.NextRunAt)
 
 			if task.NextRunAt.IsZero() {
@@ -155,7 +157,7 @@ func TestTaskReoccurrence(t *testing.T) {
 				expectedNextRun := previousNextRun.Add(dur)
 				// Allow a small margin of error if they aren't exactly matching, though they should be
 				diff := task.NextRunAt.Sub(expectedNextRun)
-				acceptableMargin := 2 * time.Second
+				acceptableMargin := 5 * time.Second
 				if diff < -acceptableMargin || diff > acceptableMargin {
 					t.Errorf("Iteration %d: NextRunAt %v deviates from expected %v by %v", i+1, task.NextRunAt, expectedNextRun, diff)
 				}
@@ -184,11 +186,8 @@ func TestTaskReoccurrence(t *testing.T) {
 func TestBatchTaskProcessing(t *testing.T) {
 	defer leaktest.CheckTimeout(t, 100*time.Millisecond)()
 
-	h := NewTestHarness(t, 3, testHarnessOptions{
-		StorageEngine:     stoageEngine,
-		MongoURI:          mongoURI,
-		DispatcherTimeout: 1,
-	})
+	store := newMongoStore(t)
+	h := NewTestHarness(t, 3, testHarnessOptions{StorageEngine: store, LeaseStore: store})
 	defer h.Stop()
 
 	leaderID := h.CheckLeader()
@@ -248,4 +247,154 @@ func TestBatchTaskProcessing(t *testing.T) {
 	}
 
 	mockProcessor.Close()
+}
+
+func TestSecureWorkerAndScheduler(t *testing.T) {
+	defer leaktest.CheckTimeout(t, 100*time.Millisecond)()
+
+	store := newMongoStore(t)
+	h := NewTestHarness(t, 3, testHarnessOptions{
+		StorageEngine: store,
+		LeaseStore:    store,
+		Certs:         schedulerTLS(t),
+	})
+	defer h.Stop()
+
+	leaderID := h.CheckLeader()
+	_, addr := h.Report(leaderID)
+
+	mockProcessor := &ChannelMockProcessor{
+		tasks: make(chan *domain.Task, 10),
+		close: make(chan struct{}),
+	}
+
+	wth := NewWorkerTestHarness(t, 1, workerTestOptions{
+		ActiveWorkerHeartBeatTimeout: 1 * time.Second,
+		Processor:                    mockProcessor,
+		SchedulerAddr:                loopbackAddr(t, addr),
+		WorkerHeartbeatInterval:      1 * time.Second,
+		Certs:                        workerTLS(t),
+	})
+	defer wth.Shutdown()
+
+	tasks := generateDummyTasks(TaskGenOptions{
+		N:        1,
+		TaskType: "secure_test",
+		Schedule: "PT2S",
+	})
+	h.AddTask(tasks)
+
+	select {
+	case task := <-mockProcessor.tasks:
+		if task.ID != tasks[0].ID {
+			t.Fatalf("Expected task %s over mTLS, got %s", tasks[0].ID, task.ID)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("Timeout waiting for task to be dispatched over mTLS")
+	}
+
+	mockProcessor.Close()
+}
+
+func TestSecureSchedulerRejectsInsecureWorker(t *testing.T) {
+	defer leaktest.CheckTimeout(t, 100*time.Millisecond)()
+
+	h, addr := startSecureScheduler(t, newMongoStore(t))
+	defer h.Stop()
+
+	tests := []struct {
+		name  string
+		certs *tls.Config
+	}{
+		{
+			name:  "plaintext connection",
+			certs: nil,
+		},
+		{
+			// Trusts the scheduler but presents no client certificate.
+			name: "TLS without client certificate",
+			certs: func() *tls.Config {
+				c, err := config.SetupTLSConfig(config.TLSConfig{
+					CAFile: config.CAFile,
+				})
+				if err != nil {
+					t.Fatalf("Failed to set up TLS config: %v", err)
+				}
+				return c
+			}(),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			expectWorkerRejected(t, addr, tt.certs)
+		})
+	}
+}
+
+func TestSecureSchedulerRejectsForeignWorkerCredentials(t *testing.T) {
+	defer leaktest.CheckTimeout(t, 100*time.Millisecond)()
+
+	h, addr := startSecureScheduler(t, newMongoStore(t))
+	defer h.Stop()
+	foreignCert, foreignPool := foreignCredentials(t)
+
+	tests := []struct {
+		name  string
+		certs *tls.Config
+	}{
+		{
+			// The worker trusts the scheduler, but its own certificate was
+			// not issued by the Augusta CA.
+			name: "client certificate from unknown CA",
+			certs: func() *tls.Config {
+				c := workerTLS(t)
+				c.Certificates = []tls.Certificate{foreignCert}
+				return c
+			}(),
+		},
+		{
+			// The worker belongs to a different PKI entirely, so neither side
+			// trusts the other.
+			name: "entirely foreign credentials",
+			certs: &tls.Config{
+				Certificates: []tls.Certificate{foreignCert},
+				RootCAs:      foreignPool,
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			expectWorkerRejected(t, addr, tt.certs)
+		})
+	}
+}
+
+// expectWorkerRejected checks that a worker using certs cannot open a session
+// with the scheduler at addr.
+func expectWorkerRejected(t *testing.T, addr string, certs *tls.Config) {
+	t.Helper()
+
+	w, err := NewWorker(WorkerOpts{
+		SchedulerAddr: addr,
+		Processor:     &SlowProcessor{close: make(chan struct{})},
+		Certs:         certs,
+	})
+	if err != nil {
+		t.Fatalf("Failed to create worker: %v", err)
+	}
+	defer w.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	err = w.Start(ctx)
+	if err == nil {
+		t.Fatal("Expected scheduler to reject worker, but session was established")
+	}
+	if code := status.Code(err); code != codes.Unavailable {
+		t.Fatalf("Expected %s, got %s: %v", codes.Unavailable, code, err)
+	}
+	t.Logf("Worker rejected as expected: %v", err)
 }

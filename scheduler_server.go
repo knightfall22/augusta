@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"strings"
 
 	"go.opentelemetry.io/contrib/bridges/otellogrus"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
@@ -17,16 +18,24 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/knightfall22/augusta/internal/domain"
+	"github.com/knightfall22/augusta/kms"
+	"github.com/knightfall22/augusta/kms/keygen"
 	"github.com/knightfall22/augusta/utils"
 	"github.com/sirupsen/logrus"
 )
+
+type KeyStore interface {
+	GetKeyByHash(ctx context.Context, hash []byte) (*kms.Record, error)
+}
 
 type SchedulerServer struct {
 	Router    *http.ServeMux
 	Address   string
 	Scheduler *Scheduler
 
-	srv *http.Server
+	srv      *http.Server
+	keyStore KeyStore
+	secure   bool
 
 	logger *logrus.Logger
 
@@ -46,11 +55,74 @@ func (s *SchedulerServer) initRouter() error {
 	return nil
 }
 
+func (s *SchedulerServer) Authentication(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		logger := s.logger.WithContext(r.Context()).WithField("middleware", "Authentication")
+		if !s.secure {
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		//extract bearer token
+		token, err := extractBearerToken(r)
+		if err != nil {
+			s.renderJSONError(w, err.Error(), http.StatusUnauthorized)
+			return
+		}
+
+		if !keygen.ValidFormat(token) {
+			logger.Error("token invalid")
+			s.renderJSONError(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+
+		hash := keygen.HashKey(token)
+
+		key, err := s.keyStore.GetKeyByHash(r.Context(), hash)
+		if err != nil {
+			logger.Error(err)
+			s.renderJSONError(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+
+		if key.Status != kms.Active {
+			logger.Errorf("requested key is invalid %s", key.Status)
+			s.renderJSONError(w, "key invalid", http.StatusUnauthorized)
+			return
+		}
+
+		ctx := WithCaller(r.Context(), Caller{KeyID: key.Id, Name: key.Name, Hint: key.Hint})
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func extractBearerToken(r *http.Request) (string, error) {
+	values := r.Header.Values("Authorization")
+	if len(values) != 1 {
+		return "", errors.New("unauthorized")
+	}
+
+	scheme, token, ok := strings.Cut(values[0], " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") {
+		return "", errors.New("unauthorized")
+	}
+
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return "", errors.New("unauthorized")
+	}
+
+	return token, nil
+}
+
 func NewSchedulerServer(address string,
 	scheduler *Scheduler,
 	lp logOtel.LoggerProvider,
 	tp trace.TracerProvider,
-	mp metric.MeterProvider) *SchedulerServer {
+	mp metric.MeterProvider,
+	secure bool,
+	keyStore KeyStore,
+) *SchedulerServer {
 	var t trace.Tracer
 	if tp != nil {
 		t = tp.Tracer("github.com/knightfall22/augusta/server")
@@ -71,6 +143,8 @@ func NewSchedulerServer(address string,
 		Scheduler: scheduler,
 		logger:    logger,
 		tracer:    t,
+		secure:    secure,
+		keyStore:  keyStore,
 	}
 }
 
@@ -78,7 +152,7 @@ func (s *SchedulerServer) Start() error {
 	s.initRouter()
 	s.srv = &http.Server{
 		Addr:    s.Address,
-		Handler: otelhttp.NewHandler(s.Router, "augusta-scheduler-server"),
+		Handler: otelhttp.NewHandler(s.Authentication(s.Router), "augusta-scheduler-server"),
 	}
 
 	//Todo: Instrument Scheduler

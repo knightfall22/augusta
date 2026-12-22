@@ -2,6 +2,7 @@ package augusta
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"log"
 	"math/rand/v2"
@@ -24,6 +25,7 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 )
 
 type state int
@@ -176,8 +178,13 @@ type SchedulerOptions struct {
 
 	TracerProvider trace.TracerProvider
 
+	// Certs enables mTLS on the gRPC server when non-nil.
+	Certs *tls.Config
+
 	MeterProvider metric.MeterProvider
 }
+
+const OTELNAME = "github.com/knightfall22/augusta/scheduler"
 
 // NewScheduler creates a new Scheduler instance
 func NewScheduler(opts SchedulerOptions) (*Scheduler, error) {
@@ -202,20 +209,20 @@ func NewScheduler(opts SchedulerOptions) (*Scheduler, error) {
 
 	var t trace.Tracer
 	if opts.TracerProvider != nil {
-		t = opts.TracerProvider.Tracer("github.com/knightfall22/augusta/scheduler")
+		t = opts.TracerProvider.Tracer(OTELNAME)
 	} else {
-		t = otel.Tracer("github.com/knightfall22/augusta/scheduler")
+		t = otel.Tracer(OTELNAME)
 	}
 
 	logger := logrus.New()
 	if opts.Logger == nil {
 		hook := otellogrus.NewHook(
-			"github.com/knightfall22/augusta/scheduler",
+			OTELNAME,
 		)
 		logger.AddHook(hook)
 	} else {
 		hook := otellogrus.NewHook(
-			"github.com/knightfall22/augusta/scheduler",
+			OTELNAME,
 			otellogrus.WithLoggerProvider(opts.Logger),
 		)
 		logger.AddHook(hook)
@@ -224,7 +231,9 @@ func NewScheduler(opts SchedulerOptions) (*Scheduler, error) {
 
 	var mp metric.Meter
 	if opts.MeterProvider != nil {
-		mp = opts.MeterProvider.Meter("github.com/knightfall22/augusta/scheduler")
+		mp = opts.MeterProvider.Meter(OTELNAME)
+	} else {
+		mp = otel.Meter(OTELNAME)
 	}
 
 	schedulerLogger := logger.WithContext(ctx).WithField("scheduler", opts.ID)
@@ -258,7 +267,14 @@ func NewScheduler(opts SchedulerOptions) (*Scheduler, error) {
 	elector := NewElector(opts.ID, opts.LeaseStorage, opts.LeaseDuration, schedulerLogger, &scheduler.wg)
 	scheduler.Elector = elector
 
-	scheduler.grpcServer = grpc.NewServer()
+	if opts.Certs != nil {
+		creds := credentials.NewTLS(opts.Certs)
+		opts := []grpc.ServerOption{grpc.Creds(creds)}
+		scheduler.grpcServer = grpc.NewServer(opts...)
+	} else {
+		scheduler.grpcServer = grpc.NewServer()
+	}
+
 	pb.RegisterSchedulerServiceServer(scheduler.grpcServer, dispatch)
 	schedulerLogger.Infof("Starting Scheduler: %s", opts.ID)
 

@@ -1,0 +1,11 @@
+# Keep secrets, local state and non-Go material out of the build context.
+.git
+.env
+.env.*
+*.pem
+*.csr
+*.secret
+observability
+scripts
+assets
+*.md

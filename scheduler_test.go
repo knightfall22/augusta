@@ -2,29 +2,62 @@ package augusta
 
 import (
 	"context"
-	"flag"
+	"log"
+	"os"
 	"testing"
 	"time"
 
 	"github.com/fortytw2/leaktest"
 	"github.com/knightfall22/augusta/internal/domain"
 	inMemoryStorage "github.com/knightfall22/augusta/internal/storage/inmemory"
+	storage "github.com/knightfall22/augusta/internal/storage/mongodb"
+	"github.com/testcontainers/testcontainers-go/modules/mongodb"
 )
 
 var (
-	stoageEngine string
-	mongoURI     string
+	mongoURI string
+	dbname   = "augusta-test"
 )
 
-func init() {
-	flag.StringVar(&stoageEngine, "storage", "in-memory", "Used to set the storage engine used by the scheduler can be either in-memory or mongodb")
-	flag.StringVar(&mongoURI, "mongo", "mongodb://localhost:27017", "Used to set the mongo uri for the mongodb storage engine")
+func TestMain(m *testing.M) {
+	ctx := context.Background()
+	mongoDBContainer, err := mongodb.Run(context.Background(), "mongo:9",
+		mongodb.WithReplicaSet("rs0"),
+	)
+	if err != nil {
+		log.Fatalf("cannot start mongoDB container %v", err)
+	}
 
+	uri, err := mongoDBContainer.ConnectionString(ctx)
+	if err != nil {
+		log.Printf("cannot get connection string %v", err)
+	}
+
+	mongoURI = uri
+	code := m.Run()
+	_ = mongoDBContainer.Terminate(ctx)
+	os.Exit(code)
 }
+
+func newMongoStore(t *testing.T) *storage.MongoStore {
+	t.Helper()
+
+	mdb, err := storage.NewMongoStore(dbname, mongoURI, nil, nil)
+	if err != nil {
+		t.Fatalf("cannot open db %v", err)
+	}
+
+	t.Cleanup(func() {
+		mdb.Flush(context.Background())
+	})
+	return mdb
+}
+
 func TestLeaderLeaseElection(t *testing.T) {
 	defer leaktest.CheckTimeout(t, 100*time.Millisecond)()
 
-	h := NewTestHarness(t, 3, testHarnessOptions{StorageEngine: stoageEngine, MongoURI: mongoURI})
+	store := newMongoStore(t)
+	h := NewTestHarness(t, 3, testHarnessOptions{StorageEngine: store, LeaseStore: store})
 
 	h.CheckLeader()
 
@@ -35,7 +68,8 @@ func TestLeaderLeaseElection(t *testing.T) {
 func TestLeaderLeaseShutdownAndNewLeader(t *testing.T) {
 	defer leaktest.CheckTimeout(t, 100*time.Millisecond)()
 
-	h := NewTestHarness(t, 3, testHarnessOptions{StorageEngine: stoageEngine, MongoURI: mongoURI})
+	store := newMongoStore(t)
+	h := NewTestHarness(t, 3, testHarnessOptions{StorageEngine: store, LeaseStore: store})
 
 	leaderID := h.CheckLeader()
 
@@ -109,5 +143,4 @@ func TestAddTaskToScheduler(t *testing.T) {
 		})
 	}
 
-	scheduler.StorageEngine.Flush(context.Background())
 }
