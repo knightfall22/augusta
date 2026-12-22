@@ -150,9 +150,17 @@ func NewSchedulerServer(address string,
 
 func (s *SchedulerServer) Start() error {
 	s.initRouter()
+	root := http.NewServeMux()
+	root.HandleFunc("GET /healthz", s.HTTPHealthCheck)
+	root.HandleFunc("GET /leader", s.HTTPLeaderProbe)
+	root.Handle("/", s.Authentication(s.Router))
+
 	s.srv = &http.Server{
-		Addr:    s.Address,
-		Handler: otelhttp.NewHandler(s.Authentication(s.Router), "augusta-scheduler-server"),
+		Addr: s.Address,
+		Handler: otelhttp.NewHandler(root, "augusta-scheduler-server",
+			otelhttp.WithFilter(func(r *http.Request) bool {
+				return r.URL.Path != "/leader" && r.URL.Path != "/healthz"
+			})),
 	}
 
 	//Todo: Instrument Scheduler

@@ -38,6 +38,37 @@ func TestWorkerInitialization(t *testing.T) {
 	h.Stop()
 }
 
+func TestWorkerDoneWhenLeaderStops(t *testing.T) {
+	store := newMongoStore(t)
+	h := NewTestHarness(t, 3, testHarnessOptions{StorageEngine: store, LeaseStore: store})
+	defer h.Stop()
+
+	leaderID := h.CheckLeader()
+	_, addr := h.Report(leaderID)
+
+	wth := NewWorkerTestHarness(t, 1, workerTestOptions{
+		SchedulerAddr:           addr,
+		Processor:               &SlowProcessor{close: make(chan struct{})},
+		WorkerHeartbeatInterval: 100 * time.Millisecond,
+	})
+	defer wth.Shutdown()
+	w := wth.workers[0]
+
+	select {
+	case <-w.Done():
+		t.Fatal("Done closed while the leader was still up")
+	case <-time.After(500 * time.Millisecond):
+	}
+
+	h.StopScheduler(leaderID)
+
+	select {
+	case <-w.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("Done not closed after the leader stopped")
+	}
+}
+
 func TestActiveTasks(t *testing.T) {
 	defer leaktest.CheckTimeout(t, 100*time.Millisecond)()
 	store := newMongoStore(t)
