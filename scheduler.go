@@ -308,11 +308,10 @@ func (s *Scheduler) Start() error {
 }
 
 func (s *Scheduler) startElector() {
-
 	s.stateTransition()
-
+	s.Lock()
 	s.watcher = s.Elector.Run(s.ctx)
-
+	s.Unlock()
 }
 
 func (s *Scheduler) stateTransition() {

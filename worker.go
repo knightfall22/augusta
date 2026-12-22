@@ -721,8 +721,8 @@ func (w *Worker) activeTasksSlice() []string {
 
 func (w *Worker) Close() {
 	close(w.quit)
-	close(w.resultCh)
 	w.conn.Close()
 	w.wg.Wait()
+	close(w.resultCh)
 	w.Logger.Info("worker closed")
 }
