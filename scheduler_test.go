@@ -9,7 +9,6 @@ import (
 
 	"github.com/fortytw2/leaktest"
 	"github.com/knightfall22/augusta/internal/domain"
-	inMemoryStorage "github.com/knightfall22/augusta/internal/storage/inmemory"
 	storage "github.com/knightfall22/augusta/internal/storage/mongodb"
 	"github.com/testcontainers/testcontainers-go/modules/mongodb"
 )
@@ -93,9 +92,11 @@ func TestLeaderLeaseShutdownAndNewLeader(t *testing.T) {
 func TestAddTaskToScheduler(t *testing.T) {
 	defer leaktest.CheckTimeout(t, 100*time.Millisecond)()
 
+	store := newMongoStore(t)
+
 	scheduler, _ := NewScheduler(SchedulerOptions{
-		StorageEngine: inMemoryStorage.NewInMemStorage(),
-		LeaseStorage:  inMemoryStorage.NewInMemStorage(),
+		StorageEngine: store,
+		LeaseStorage:  store,
 	})
 
 	tests := []struct {
