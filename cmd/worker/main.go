@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io/fs"
 	"log"
+	"math/rand"
 	"os"
 	"os/signal"
 	"syscall"
@@ -20,11 +21,11 @@ type Processor struct {
 
 func (p Processor) Process(ctx context.Context, task *domain.Task) error {
 	//randomly throw an error
-	// if rand.Intn(10) == 0 {
-	return errors.New("failed to process task")
-	// }
+	if rand.Intn(10) == 0 {
+		return errors.New("failed to process task")
+	}
 
-	// log.Printf("Processing Task: %s", task.ID)
+	log.Printf("Processing Task: %s", task.ID)
 	return nil
 }
 
