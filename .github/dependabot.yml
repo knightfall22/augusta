@@ -1,0 +1,21 @@
+# Keeps Go modules, the SHA-pinned GitHub Actions and the Dockerfile base
+# images up to date with weekly pull requests.
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      opentelemetry:
+        patterns: ["go.opentelemetry.io/*"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: docker
+    directories: ["/", "/cmd/worker"]
+    schedule:
+      interval: weekly
