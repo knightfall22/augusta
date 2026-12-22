@@ -25,7 +25,7 @@ var (
 
 func TestMain(m *testing.M) {
 	ctx := context.Background()
-	mongoDBContainer, err := mongodb.Run(context.Background(), "mongo:6", mongodb.WithReplicaSet("rs0"))
+	mongoDBContainer, err := mongodb.Run(context.Background(), "mongo:9", mongodb.WithReplicaSet("rs0"))
 
 	if err != nil {
 		log.Fatalf("cannot start mongoDB container %v", err)

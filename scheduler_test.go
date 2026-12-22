@@ -53,7 +53,9 @@ func newMongoStore(t *testing.T) *storage.MongoStore {
 	}
 
 	t.Cleanup(func() {
-		mdb.Flush(context.Background())
+		if err := mdb.Flush(context.Background()); err != nil {
+			t.Logf("cannot cleanup mongo store %v", err)
+		}
 	})
 	return mdb
 }
