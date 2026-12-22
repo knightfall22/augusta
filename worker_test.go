@@ -68,12 +68,13 @@ func TestActiveTasks(t *testing.T) {
 
 	ids := h.AddTask(tasks)
 
-	sleepMs(2500)
-	wth.CompareActiveTasks(ids)
+	// Tasks are due in 2s, but the dispatcher only picks them up on its next
+	// poll, up to DispatcherTimeout (5s) later.
+	wth.CompareActiveTasks(ids, 10*time.Second)
 
 	slowProcessor.Close()
 	sleepMs(1000)
-	wth.CompareActiveTasks([]string{})
+	wth.CompareActiveTasks([]string{}, 0)
 }
 
 type ChannelMockProcessor struct {

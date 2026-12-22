@@ -221,22 +221,42 @@ func NewWorkerTestHarness(t *testing.T, n int, opt workerTestOptions) *WorkerTes
 	}
 }
 
-func (wth *WorkerTestHarness) CompareActiveTasks(ids []string) {
-	allActiveTasks := make(map[string]struct{})
-	for _, w := range wth.workers {
-		for _, t := range w.activeTasksSlice() {
-			if _, ok := allActiveTasks[t]; !ok {
-				allActiveTasks[t] = struct{}{}
-				continue
-			}
-			wth.t.Fatal("Duplicate task found")
-		}
-	}
+// CompareActiveTasks waits up to timeout for every task in ids to have been
+// active on a worker, and fails if a task is ever active on two workers at
+// once. The dispatcher polls the store on a fixed interval, so when a task
+// reaches a worker depends on where that interval was when the task was added;
+// a single check at a fixed time is flaky.
+func (wth *WorkerTestHarness) CompareActiveTasks(ids []string, timeout time.Duration) {
+	wth.t.Helper()
 
-	for _, id := range ids {
-		if _, ok := allActiveTasks[id]; !ok {
-			wth.t.Fatal("Task not found")
+	seen := make(map[string]struct{})
+	deadline := time.Now().Add(timeout)
+	for {
+		activeNow := make(map[string]struct{})
+		for _, w := range wth.workers {
+			for _, t := range w.activeTasksSlice() {
+				if _, ok := activeNow[t]; ok {
+					wth.t.Fatalf("Duplicate task found: %s", t)
+				}
+				activeNow[t] = struct{}{}
+				seen[t] = struct{}{}
+			}
 		}
+
+		var missing []string
+		for _, id := range ids {
+			if _, ok := seen[id]; !ok {
+				missing = append(missing, id)
+			}
+		}
+		if len(missing) == 0 {
+			return
+		}
+
+		if time.Now().After(deadline) {
+			wth.t.Fatalf("Tasks not active after %v: %v", timeout, missing)
+		}
+		sleepMs(50)
 	}
 }
 

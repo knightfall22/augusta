@@ -5,3 +5,4 @@ scripts
 .env
 mtls_guide.md
 ci_plan.md
+test.log
