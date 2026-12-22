@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"log"
-	"math/rand/v2"
 	"os"
 	"testing"
 	"time"
@@ -273,10 +272,8 @@ func generateDummyTasks(opts taskGenOptions) []*domain.Task {
 		opts.Outliers = opts.N
 	}
 
-	for range opts.Outliers {
-		idx := rand.IntN(opts.N)
-
-		tasks[idx].NextRunAt = time.Now().Add(14 * time.Minute)
+	for i := range opts.Outliers {
+		tasks[i].NextRunAt = time.Now().Add(14 * time.Minute)
 	}
 
 	return tasks
