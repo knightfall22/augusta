@@ -70,6 +70,15 @@ func main() {
 
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-	<-quit
-	worker.Close()
+	select {
+	case <-quit:
+		worker.Close()
+	case <-worker.Done():
+		// The worker doesn't reconnect. Exit non-zero so a supervisor (e.g.
+		// Kubernetes) restarts it and it dials the scheduler again.
+		log.Print("Lost the session with the scheduler, exiting")
+		worker.Close()
+		providers.Shutdown(ctx) // os.Exit skips deferred calls; flush telemetry first
+		os.Exit(1)
+	}
 }

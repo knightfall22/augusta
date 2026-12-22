@@ -6,3 +6,6 @@ scripts
 mtls_guide.md
 ci_plan.md
 test.log
+deployment
+deployment/deployment_guide.md
+deployment/k8s/configs/mongo.env

@@ -115,6 +115,11 @@ type Worker struct {
 	// the signal and cleanly terminates.
 	quit chan struct{}
 
+	// done is closed, exactly once through doneOnce, when the worker stops
+	// working: its stream to the scheduler ended or Close was called. See Done.
+	done     chan struct{}
+	doneOnce sync.Once
+
 	tracer trace.Tracer
 }
 
@@ -216,6 +221,7 @@ func NewWorker(opts WorkerOpts) (*Worker, error) {
 		conn:                         conn,
 		client:                       client,
 		quit:                         make(chan struct{}),
+		done:                         make(chan struct{}),
 		active_tasks:                 make(map[string]struct{}),
 		tracer:                       t,
 	}, nil
@@ -233,7 +239,10 @@ func (w *Worker) Start(ctx context.Context) error {
 	w.stream = stream
 
 	//TODO: look into adding context to these functions or wrap ctx with stream context
-	w.workerHeartbeat()
+	if err := w.workerHeartbeat(); err != nil {
+		useLogger.Errorf("Cannot register with scheduler: %v", err)
+		return err
+	}
 	w.msgListener()
 	w.activeTaskHeartbeat()
 
@@ -251,7 +260,10 @@ func (w *Worker) Start(ctx context.Context) error {
 //  2. Keep-Alive: It spins up a background goroutine to periodically ping the
 //     Control Plane. This prevents the L4 Load Balancer from dropping an idle TCP
 //     socket and prevents the Scheduler's Sweeper from prematurely evicting the session.
-func (w *Worker) workerHeartbeat() {
+//
+// It returns an error if the registration can't be sent; the caller owns the
+// worker and decides whether to Close it.
+func (w *Worker) workerHeartbeat() error {
 	useLogger := w.Logger.WithField("method", "workerHeartbeat")
 
 	if err := w.stream.Send(&pb.ClientMessage{
@@ -262,9 +274,7 @@ func (w *Worker) workerHeartbeat() {
 			},
 		},
 	}); err != nil {
-		useLogger.Errorf("failed to registration message: %v", err)
-		w.Close()
-		return
+		return err
 	}
 
 	w.wg.Go(func() {
@@ -275,6 +285,7 @@ func (w *Worker) workerHeartbeat() {
 				return
 			case <-w.stream.Context().Done():
 				useLogger.Info("stream closed")
+				w.markDone(w.stream.Context().Err())
 				return
 			case <-time.After(w.WorkerHeartbeatInterval):
 				if err := w.stream.Send(&pb.ClientMessage{
@@ -285,13 +296,17 @@ func (w *Worker) workerHeartbeat() {
 					},
 				}); err != nil {
 					useLogger.Errorf("failed to heartbeat message: %v", err)
-
+					// Without heartbeats the scheduler evicts this worker, so
+					// the session is over even if the stream isn't closed yet.
+					w.markDone(err)
 					return
 				}
 				useLogger.Infof("Sent heartbeat to scheduler")
 			}
 		}
 	})
+
+	return nil
 }
 
 // msgListener is the primary network ingress engine for the worker.
@@ -311,16 +326,22 @@ func (w *Worker) msgListener() {
 				return
 			case <-w.stream.Context().Done():
 				useLogger.Info("stream closed")
+				w.markDone(w.stream.Context().Err())
 				return
 			default:
 			}
+			// Every end of the stream surfaces here, since this loop is always
+			// reading: the server returning (io.EOF), the connection dropping,
+			// or a gateway refusing the stream.
 			msg, err := w.stream.Recv()
 			if err == io.EOF {
 				useLogger.Errorf("server closed the stream: %v", err)
+				w.markDone(err)
 				return
 			}
 			if err != nil {
 				useLogger.Errorf("failed to receive message: %v", err)
+				w.markDone(err)
 				return
 			}
 
@@ -602,6 +623,7 @@ func (w *Worker) batchProcessor() {
 			case <-w.quit:
 				return
 			case <-w.stream.Context().Done():
+				w.markDone(w.stream.Context().Err())
 				return
 			case <-ticker.C:
 				w.mu.RLock()
@@ -680,6 +702,7 @@ func (w *Worker) activeTaskHeartbeat() {
 				return
 			case <-w.stream.Context().Done():
 				useLogger.Info("stream closed")
+				w.markDone(w.stream.Context().Err())
 				return
 			case <-ticker.C:
 				activeTasks := w.activeTasksSlice()
@@ -697,8 +720,10 @@ func (w *Worker) activeTaskHeartbeat() {
 					},
 				}); err != nil {
 					useLogger.Errorf("failed to task heartbeat: %v", err)
+					// Without these the scheduler's reaper re-queues the running
+					// tasks, so the session is over.
+					w.markDone(err)
 					return
-
 				}
 				useLogger.Infof("Sent task heartbeat to scheduler for %d tasks", len(activeTasks))
 			}
@@ -719,7 +744,40 @@ func (w *Worker) activeTasksSlice() []string {
 	return result
 }
 
+// Done returns a channel that is closed when the worker stops working: its
+// stream to the scheduler ended (the scheduler went away, the connection
+// dropped, a gateway refused the stream), a heartbeat could not be sent, or
+// Close was called. Like ctx.Done(), any number of goroutines can wait on it.
+//
+// The worker does not reconnect. A program that should keep working can treat
+// Done as fatal and exit, so its supervisor (e.g. Kubernetes) restarts it and
+// it dials the scheduler again:
+//
+//	select {
+//	case <-quit:
+//		worker.Close()
+//	case <-worker.Done():
+//		worker.Close()
+//		os.Exit(1)
+//	}
+func (w *Worker) Done() <-chan struct{} {
+	return w.done
+}
+
+// markDone closes done the first time it is called; later calls do nothing.
+// Several goroutines notice a dead stream at about the same time, and closing
+// a channel twice panics. cause is logged; nil means a deliberate Close.
+func (w *Worker) markDone(cause error) {
+	w.doneOnce.Do(func() {
+		if cause != nil {
+			w.Logger.WithField("method", "markDone").Errorf("Lost session with scheduler: %v", cause)
+		}
+		close(w.done)
+	})
+}
+
 func (w *Worker) Close() {
+	w.markDone(nil)
 	close(w.quit)
 	w.conn.Close()
 	w.wg.Wait()

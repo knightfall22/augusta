@@ -9,3 +9,7 @@ observability
 scripts
 assets
 *.md
+# deployment/: only workers/ is needed to build the simulated worker images;
+# k8s/ holds mongo.env (credentials) and observability/ the Slack webhook.
+deployment/k8s
+deployment/observability
