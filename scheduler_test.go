@@ -68,6 +68,16 @@ func TestLeaderLeaseElection(t *testing.T) {
 
 	h.CheckLeader()
 
+	// GetState backs the /leader probe, so it must answer at once rather than
+	// wait for the elector's next renewal (5-9s with a 10s lease).
+	for _, s := range h.scheduler {
+		start := time.Now()
+		s.GetState()
+		if d := time.Since(start); d > 500*time.Millisecond {
+			t.Fatalf("GetState on scheduler %s took %s", s.ID, d)
+		}
+	}
+
 	h.Stop()
 
 }

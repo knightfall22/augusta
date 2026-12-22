@@ -308,23 +308,28 @@ func (s *Scheduler) Start() error {
 }
 
 func (s *Scheduler) startElector() {
-	s.stateTransition()
+	watcher := s.Elector.Run(s.ctx)
 	s.Lock()
-	s.watcher = s.Elector.Run(s.ctx)
+	s.watcher = watcher
 	s.Unlock()
+	s.stateTransition(watcher)
 }
 
-func (s *Scheduler) stateTransition() {
+func (s *Scheduler) stateTransition(watcher chan Watcher) {
 	s.wg.Go(func() {
 		for {
-			s.Lock()
+			// Wait for the elector without holding the lock: it only reports
+			// every few seconds, and GetState (the /leader probe) needs the
+			// lock in the meantime.
 			select {
 			case <-s.ctx.Done():
+				s.Lock()
 				s.State = Dead
 				s.Unlock()
 				s.Logger.Info("Stopping scheduler")
 				return
-			case watch := <-s.watcher:
+			case watch := <-watcher:
+				s.Lock()
 				switch watch.Err {
 				case utils.ErrCannotAquireLock:
 					if s.State == Leader {
