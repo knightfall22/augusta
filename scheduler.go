@@ -308,19 +308,16 @@ func (s *Scheduler) Start() error {
 }
 
 func (s *Scheduler) startElector() {
-	watcher := s.Elector.Run(s.ctx)
 	s.Lock()
-	s.watcher = watcher
+	s.watcher = s.Elector.Run(s.ctx)
 	s.Unlock()
-	s.stateTransition(watcher)
+	s.stateTransition()
 }
 
-func (s *Scheduler) stateTransition(watcher chan Watcher) {
+func (s *Scheduler) stateTransition() {
 	s.wg.Go(func() {
 		for {
-			// Wait for the elector without holding the lock: it only reports
-			// every few seconds, and GetState (the /leader probe) needs the
-			// lock in the meantime.
+
 			select {
 			case <-s.ctx.Done():
 				s.Lock()
@@ -328,26 +325,28 @@ func (s *Scheduler) stateTransition(watcher chan Watcher) {
 				s.Unlock()
 				s.Logger.Info("Stopping scheduler")
 				return
-			case watch := <-watcher:
+			case watch := <-s.watcher:
 				s.Lock()
-				switch watch.Err {
-				case utils.ErrCannotAquireLock:
-					if s.State == Leader {
-						s.Logger.Info("Leader lost")
-						s.Dispatcher.Stop()
+				{
+					switch watch.Err {
+					case utils.ErrCannotAquireLock:
+						if s.State == Leader {
+							s.Logger.Info("Leader lost")
+							s.Dispatcher.Stop()
+						}
+						s.State = Follower
+					case nil:
+						if s.State != Leader {
+							s.Logger.Info("Leader Acquired")
+							s.Dispatcher.Run(s.ctx)
+						}
+						s.State = Leader
+					default:
+						s.Logger.Errorf("error as occured %v", watch.Err)
+						s.Stop()
+						s.Unlock()
+						return
 					}
-					s.State = Follower
-				case nil:
-					if s.State != Leader {
-						s.Logger.Info("Leader Acquired")
-						s.Dispatcher.Run(s.ctx)
-					}
-					s.State = Leader
-				default:
-					s.Logger.Errorf("error as occured %v", watch.Err)
-					s.Stop()
-					s.Unlock()
-					return
 				}
 				s.Unlock()
 			}

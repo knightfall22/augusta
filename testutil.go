@@ -72,9 +72,6 @@ func NewTestHarness(t *testing.T, n int, opts testHarnessOptions) *TestHarness {
 	}
 }
 
-// CheckLeader waits for exactly one scheduler to report Leader and returns its
-// ID. The elector first tries for the lease after 50-100% of the lease duration
-// (10s here), so allow two lease durations.
 func (th *TestHarness) CheckLeader() string {
 	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
