@@ -481,6 +481,7 @@ func (w *Worker) sendTaskResult(taskResult *sendTaskResult) error {
 				WorkerId:      w.ID,
 				TraceMetadata: outCarrier,
 				DispatchTime:  taskResult.dispatch_time,
+				ReceivedLag:   taskResult.received_lag,
 				ExecutionLag:  taskResult.executionLag,
 			},
 		},
