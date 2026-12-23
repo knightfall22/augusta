@@ -495,7 +495,7 @@ func (p *Dispatcher) ConnectSession(stream pb.SchedulerService_ConnectSessionSer
 					attribute.Bool("worker.batch.type", false),
 				))
 
-				duration := msg.TaskResult.ReceivedLag
+				duration := msg.TaskResult.GetReceivedLag()
 
 				p.taskLatencyHistogram.Record(ctx, duration, metric.WithAttributes(
 					attribute.String("status", msg.TaskResult.GetStatus().String()),
@@ -515,7 +515,7 @@ func (p *Dispatcher) ConnectSession(stream pb.SchedulerService_ConnectSessionSer
 					attribute.Bool("worker.batch.type", false),
 				))
 
-				duration := msg.TaskResult.ReceivedLag
+				duration := msg.TaskResult.GetReceivedLag()
 
 				p.taskLatencyHistogram.Record(ctx, duration, metric.WithAttributes(
 					attribute.String("status", msg.TaskResult.GetStatus().String()),
