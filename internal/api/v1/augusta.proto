@@ -29,6 +29,7 @@ message Task {
     map<string, string> trace_metadata = 16;
     map<string, string> parent_trace_metadata = 17;
     int64 dispatch_time = 18;
+    
 };
 
 message RegisterWorker {
@@ -57,7 +58,8 @@ message TaskResult {
    string worker_id = 4;
    map<string, string> trace_metadata = 5;
    int64 dispatch_time = 6;
-    double execution_lag = 19;
+   double execution_lag = 19;
+   double received_lag = 20;
 };
 
 message TaskResultBatch {

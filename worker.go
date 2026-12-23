@@ -375,6 +375,7 @@ func (w *Worker) performWork(tasks []*pb.Task) {
 		go func() {
 			task := domain.DeserializeFromProtobuf(t)
 			dispatchTime := t.DispatchTime
+			receviedLag := time.Since(time.UnixMilli(t.DispatchTime)).Seconds()
 
 			parentCtx := task.ExtractParentTrace()
 
@@ -410,6 +411,7 @@ func (w *Worker) performWork(tasks []*pb.Task) {
 						status:        pb.Status_ERROR,
 						errMsg:        "worker panicked",
 						dispatch_time: dispatchTime,
+						received_lag:  receviedLag,
 					})
 				}
 
@@ -428,6 +430,7 @@ func (w *Worker) performWork(tasks []*pb.Task) {
 					status:        pb.Status_ERROR,
 					errMsg:        err.Error(),
 					dispatch_time: dispatchTime,
+					received_lag:  receviedLag,
 					executionLag:  time.Since(executionTime).Seconds(),
 				})
 				return
@@ -439,6 +442,7 @@ func (w *Worker) performWork(tasks []*pb.Task) {
 				status:        pb.Status_OK,
 				errMsg:        "",
 				dispatch_time: dispatchTime,
+				received_lag:  receviedLag,
 				executionLag:  time.Since(executionTime).Seconds(),
 			}); err != nil {
 				logger.Errorf("failed to send task result for task %s: %v", task.ID, err)
@@ -450,11 +454,11 @@ func (w *Worker) performWork(tasks []*pb.Task) {
 }
 
 type sendTaskResult struct {
-	ctx    context.Context
-	id     string
-	status pb.Status
-	errMsg string
-
+	ctx           context.Context
+	id            string
+	status        pb.Status
+	errMsg        string
+	received_lag  float64
 	dispatch_time int64
 	executionLag  float64
 }
@@ -505,6 +509,7 @@ func (w *Worker) performBatchWork(tasks []*pb.Task) {
 
 		go func() {
 			task := domain.DeserializeFromProtobuf(t)
+			receviedLag := time.Since(time.UnixMilli(t.DispatchTime)).Seconds()
 
 			parentCtx := task.ExtractParentTrace()
 
@@ -542,6 +547,7 @@ func (w *Worker) performBatchWork(tasks []*pb.Task) {
 						Status:        pb.Status_ERROR,
 						ErrorMessage:  "worker panic",
 						TraceMetadata: outCarrier,
+						ReceivedLag:   receviedLag,
 						DispatchTime:  t.DispatchTime,
 					}
 
@@ -574,6 +580,7 @@ func (w *Worker) performBatchWork(tasks []*pb.Task) {
 					ErrorMessage:  err.Error(),
 					TraceMetadata: outCarrier,
 					DispatchTime:  t.DispatchTime,
+					ReceivedLag:   receviedLag,
 					ExecutionLag:  time.Since(executionTime).Seconds(),
 				}
 
@@ -597,6 +604,7 @@ func (w *Worker) performBatchWork(tasks []*pb.Task) {
 				ErrorMessage:  "",
 				TraceMetadata: outCarrier,
 				DispatchTime:  t.DispatchTime,
+				ReceivedLag:   receviedLag,
 				ExecutionLag:  time.Since(executionTime).Seconds(),
 			}
 

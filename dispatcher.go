@@ -495,8 +495,7 @@ func (p *Dispatcher) ConnectSession(stream pb.SchedulerService_ConnectSessionSer
 					attribute.Bool("worker.batch.type", false),
 				))
 
-				dispatch_time := time.UnixMilli(msg.TaskResult.GetDispatchTime())
-				duration := time.Since(dispatch_time).Seconds()
+				duration := msg.TaskResult.ReceivedLag
 
 				p.taskLatencyHistogram.Record(ctx, duration, metric.WithAttributes(
 					attribute.String("status", msg.TaskResult.GetStatus().String()),
@@ -516,8 +515,7 @@ func (p *Dispatcher) ConnectSession(stream pb.SchedulerService_ConnectSessionSer
 					attribute.Bool("worker.batch.type", false),
 				))
 
-				dispatch_time := time.UnixMilli(msg.TaskResult.GetDispatchTime())
-				duration := time.Since(dispatch_time).Seconds()
+				duration := msg.TaskResult.ReceivedLag
 
 				p.taskLatencyHistogram.Record(ctx, duration, metric.WithAttributes(
 					attribute.String("status", msg.TaskResult.GetStatus().String()),
@@ -563,8 +561,7 @@ func (p *Dispatcher) ConnectSession(stream pb.SchedulerService_ConnectSessionSer
 			for _, task := range msg.TaskResultBatch.Results {
 				if task.GetStatus() == pb.Status_ERROR {
 
-					dispatch_time := time.UnixMilli(task.GetDispatchTime())
-					duration := time.Since(dispatch_time).Seconds()
+					duration := task.GetReceivedLag()
 
 					p.taskLatencyHistogram.Record(ctx, duration, metric.WithAttributes(
 						attribute.String("status", task.GetStatus().String()),
@@ -574,8 +571,7 @@ func (p *Dispatcher) ConnectSession(stream pb.SchedulerService_ConnectSessionSer
 
 				} else {
 
-					dispatch_time := time.UnixMilli(task.GetDispatchTime())
-					duration := time.Since(dispatch_time).Seconds()
+					duration := task.GetReceivedLag()
 
 					p.taskLatencyHistogram.Record(ctx, duration, metric.WithAttributes(
 						attribute.String("status", task.GetStatus().String()),
