@@ -107,7 +107,18 @@ func (w *WorkerSessionStore) UpdateWorkerSession(workerID string) error {
 	return nil
 }
 
+// CountSessions returns the number of registered workers, including those on notice.
+func (w *WorkerSessionStore) CountSessions() int64 {
+	w.RLock()
+	defer w.RUnlock()
+
+	return int64(len(w.Workers))
+}
+
 func (w *WorkerSessionStore) GetAllSessions() []*WorkerSession {
+	w.RLock()
+	defer w.RUnlock()
+
 	if len(w.Workers) > 0 {
 		result := make([]*WorkerSession, 0)
 

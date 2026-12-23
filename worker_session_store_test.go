@@ -154,6 +154,29 @@ func TestWorkerSessionStore(t *testing.T) {
 		assert.NotContains(t, workerIDs, "worker-2")
 	})
 
+	t.Run("CountSessions", func(t *testing.T) {
+		store := NewWorkerSessionStore(10 * time.Second)
+		assert.Zero(t, store.CountSessions())
+
+		store.SetWorkerSession("worker-1", &WorkerSession{WorkerID: "worker-1"})
+		store.SetWorkerSession("worker-2", &WorkerSession{WorkerID: "worker-2"})
+		assert.EqualValues(t, 2, store.CountSessions())
+
+		// A heartbeat from a registered worker must not count twice
+		store.SetWorkerSession("worker-1", &WorkerSession{WorkerID: "worker-1"})
+		assert.EqualValues(t, 2, store.CountSessions())
+
+		// Evicting a worker and then closing its stream must only count once
+		store.Lock()
+		store.Workers["worker-1"].LastHeartbeat = time.Now().Add(-1 * time.Minute)
+		store.Workers["worker-2"].LastHeartbeat = time.Now()
+		store.Unlock()
+		_, err := store.DiscardFaultyWorkers()
+		assert.NoError(t, err)
+		store.DeleteWorkerSession("worker-1")
+		assert.EqualValues(t, 1, store.CountSessions())
+	})
+
 	t.Run("GetAllSessions Empty", func(t *testing.T) {
 		store := NewWorkerSessionStore(10 * time.Second)
 

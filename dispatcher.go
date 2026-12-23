@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"strings"
 	"sync"
 	"time"
 
@@ -20,6 +19,16 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
+// Histogram bucket boundaries, in seconds. The OpenTelemetry defaults (0, 5,
+// 10, 25, ...) are sized for milliseconds and put anything under 5s in one bucket.
+var (
+	// receivedLagBuckets covers the time from dispatch to the worker receiving the task.
+	receivedLagBuckets = []float64{0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10}
+
+	// executionBuckets covers task run time, from quick tasks to multi-minute ones.
+	executionBuckets = []float64{0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 7.5, 10, 15, 20, 30, 60, 120, 300}
+)
+
 type SessionStore interface {
 	SetWorkerSession(workerID string, session *WorkerSession) (bool, error)
 	GetWorkerSession(workerID string) (*WorkerSession, error)
@@ -27,6 +36,7 @@ type SessionStore interface {
 	DeleteWorkerSession(workerID string) error
 	GetAllSessions() []*WorkerSession
 	DiscardFaultyWorkers() (int64, error)
+	CountSessions() int64
 }
 
 type SchedulerAlgorithm interface {
@@ -77,8 +87,6 @@ type Dispatcher struct {
 	timeout int
 
 	done chan struct{}
-
-	activeWorkerCount metric.Int64UpDownCounter
 
 	resultTasksCount metric.Int64Counter
 
@@ -146,12 +154,19 @@ func NewDispatcher(opts DispatcherOption) (*Dispatcher, error) {
 		opts.FaultyWorkerTimeout = 30
 	}
 
-	activceWorkerCount, err := opts.Meter.Int64UpDownCounter(
+	workerStore := NewWorkerSessionStore(0)
+
+	// Read the session count at collection time rather than adding and
+	// subtracting, so evictions and reconnects can't make the value drift.
+	if _, err := opts.Meter.Int64ObservableGauge(
 		"scheduler.active_workers",
 		metric.WithDescription("The current number of workers connected to the scheduler"),
 		metric.WithUnit("{workers}"),
-	)
-	if err != nil {
+		metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
+			o.Observe(workerStore.CountSessions())
+			return nil
+		}),
+	); err != nil {
 		return nil, err
 	}
 
@@ -168,6 +183,7 @@ func NewDispatcher(opts DispatcherOption) (*Dispatcher, error) {
 		"scheduler.task.duration",
 		metric.WithDescription("Measures the duration of task execution"),
 		metric.WithUnit("s"),
+		metric.WithExplicitBucketBoundaries(receivedLagBuckets...),
 	)
 	if err != nil {
 		return nil, err
@@ -177,6 +193,7 @@ func NewDispatcher(opts DispatcherOption) (*Dispatcher, error) {
 		"scheduler.task.scheduling_lag",
 		metric.WithDescription("Measures the discrepancy between task NextRunAt and actual dispatch time"),
 		metric.WithUnit("s"),
+		metric.WithExplicitBucketBoundaries(executionBuckets...),
 	)
 	if err != nil {
 		return nil, err
@@ -189,11 +206,10 @@ func NewDispatcher(opts DispatcherOption) (*Dispatcher, error) {
 		logger:                 opts.Logger.WithField("module", "dispatcher"),
 		wg:                     opts.Wg,
 		faultyWorkerTimeout:    opts.FaultyWorkerTimeout,
-		WorkerStore:            NewWorkerSessionStore(0),
+		WorkerStore:            workerStore,
 		Scheduler:              &RoundRobin{Name: "RoundRobin"},
 		tracer:                 opts.Tracer,
 		meter:                  opts.Meter,
-		activeWorkerCount:      activceWorkerCount,
 		resultTasksCount:       resultTasksCount,
 		taskLatencyHistogram:   taskLatencyHistogram,
 		schedulingLagHistogram: schedulingLagHistogram,
@@ -313,8 +329,6 @@ func (p *Dispatcher) reapDeadWorkers(ctx context.Context) {
 
 				logger.Infof("Evicted %d workers", n)
 
-				p.activeWorkerCount.Add(context.Background(), -n)
-
 			case <-ctx.Done():
 				logger.Info("Context Cancelled Stopping reaper")
 				return
@@ -376,9 +390,6 @@ func (p *Dispatcher) dispatchListener(workerID string) {
 
 	useLogger.Infof("beginning listener for sending tasks to worker: %s", workerID)
 	p.wg.Go(func() {
-		defer func() {
-			p.activeWorkerCount.Add(context.Background(), -1)
-		}()
 		for {
 			select {
 			case tasks := <-workerSession.taskChannel:
@@ -454,12 +465,6 @@ func (p *Dispatcher) ConnectSession(stream pb.SchedulerService_ConnectSessionSer
 			useLogger.Infof("acknowledged worker[%v]", msg.Register.GetWorkerId())
 			if !existPrev {
 				p.dispatchListener(msg.Register.GetWorkerId())
-
-				p.activeWorkerCount.Add(stream.Context(), 1, metric.WithAttributes(
-					attribute.String("worker.id", msg.Register.GetWorkerId()),
-					attribute.String("worker.tags", strings.Join(msg.Register.GetSupportedTags(), ",")),
-				))
-
 			}
 
 		case *pb.ClientMessage_TaskHeartbeat:
@@ -565,7 +570,7 @@ func (p *Dispatcher) ConnectSession(stream pb.SchedulerService_ConnectSessionSer
 
 					p.taskLatencyHistogram.Record(ctx, duration, metric.WithAttributes(
 						attribute.String("status", task.GetStatus().String()),
-						attribute.String("worker.id", task.GetWorkerId()),
+						attribute.String("worker.id", msg.TaskResultBatch.GetWorkerId()),
 						attribute.Bool("batch.worker.type", true),
 					))
 
@@ -575,14 +580,14 @@ func (p *Dispatcher) ConnectSession(stream pb.SchedulerService_ConnectSessionSer
 
 					p.taskLatencyHistogram.Record(ctx, duration, metric.WithAttributes(
 						attribute.String("status", task.GetStatus().String()),
-						attribute.String("worker.id", task.GetWorkerId()),
+						attribute.String("worker.id", msg.TaskResultBatch.GetWorkerId()),
 						attribute.Bool("batch.worker.type", true),
 					))
 
 				}
 
 				p.schedulingLagHistogram.Record(ctx, task.GetExecutionLag(), metric.WithAttributes(
-					attribute.String("worker.id", task.GetWorkerId()),
+					attribute.String("worker.id", msg.TaskResultBatch.GetWorkerId()),
 					attribute.Bool("worker.batch.type", false),
 				))
 			}
