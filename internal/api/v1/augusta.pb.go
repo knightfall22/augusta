@@ -405,6 +405,7 @@ type TaskResult struct {
 	TraceMetadata map[string]string      `protobuf:"bytes,5,rep,name=trace_metadata,json=traceMetadata,proto3" json:"trace_metadata,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	DispatchTime  int64                  `protobuf:"varint,6,opt,name=dispatch_time,json=dispatchTime,proto3" json:"dispatch_time,omitempty"`
 	ExecutionLag  float64                `protobuf:"fixed64,19,opt,name=execution_lag,json=executionLag,proto3" json:"execution_lag,omitempty"`
+	ReceivedLag   float64                `protobuf:"fixed64,20,opt,name=received_lag,json=receivedLag,proto3" json:"received_lag,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -484,6 +485,13 @@ func (x *TaskResult) GetDispatchTime() int64 {
 func (x *TaskResult) GetExecutionLag() float64 {
 	if x != nil {
 		return x.ExecutionLag
+	}
+	return 0
+}
+
+func (x *TaskResult) GetReceivedLag() float64 {
+	if x != nil {
+		return x.ReceivedLag
 	}
 	return 0
 }
@@ -820,7 +828,7 @@ const file_internal_api_v1_augusta_proto_rawDesc = "" +
 	"\x05tasks\x18\x01 \x03(\v2\x10.augusta.v1.TaskR\x05tasks\"T\n" +
 	"\rTaskHeartbeat\x12\x1b\n" +
 	"\tworker_id\x18\x01 \x01(\tR\bworkerId\x12&\n" +
-	"\x0factive_task_ids\x18\x02 \x03(\tR\ractiveTaskIds\"\xf1\x02\n" +
+	"\x0factive_task_ids\x18\x02 \x03(\tR\ractiveTaskIds\"\x94\x03\n" +
 	"\n" +
 	"TaskResult\x12\x17\n" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12*\n" +
@@ -829,7 +837,8 @@ const file_internal_api_v1_augusta_proto_rawDesc = "" +
 	"\tworker_id\x18\x04 \x01(\tR\bworkerId\x12P\n" +
 	"\x0etrace_metadata\x18\x05 \x03(\v2).augusta.v1.TaskResult.TraceMetadataEntryR\rtraceMetadata\x12#\n" +
 	"\rdispatch_time\x18\x06 \x01(\x03R\fdispatchTime\x12#\n" +
-	"\rexecution_lag\x18\x13 \x01(\x01R\fexecutionLag\x1a@\n" +
+	"\rexecution_lag\x18\x13 \x01(\x01R\fexecutionLag\x12!\n" +
+	"\freceived_lag\x18\x14 \x01(\x01R\vreceivedLag\x1a@\n" +
 	"\x12TraceMetadataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xf9\x01\n" +
