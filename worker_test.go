@@ -18,6 +18,7 @@ import (
 func TestWorkerInitialization(t *testing.T) {
 	store := newMongoStore(t)
 	h := NewTestHarness(t, 3, testHarnessOptions{StorageEngine: store, LeaseStore: store})
+	defer h.Stop()
 
 	leaderID := h.CheckLeader()
 
@@ -35,7 +36,6 @@ func TestWorkerInitialization(t *testing.T) {
 
 	w.Close()
 
-	h.Stop()
 }
 
 func TestWorkerDoneWhenLeaderStops(t *testing.T) {
@@ -369,6 +369,7 @@ func TestSecureSchedulerRejectsForeignWorkerCredentials(t *testing.T) {
 
 	h, addr := startSecureScheduler(t, newMongoStore(t))
 	defer h.Stop()
+
 	foreignCert, foreignPool := foreignCredentials(t)
 
 	tests := []struct {

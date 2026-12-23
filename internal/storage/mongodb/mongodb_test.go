@@ -43,7 +43,7 @@ func TestMain(m *testing.M) {
 		log.Fatalf("cannot get connection string %v", err)
 	}
 
-	mongoURI = uri
+	mongoURI = uri + "&directConnection=true"
 	code := m.Run()
 	_ = mongoDBContainer.Terminate(ctx)
 	os.Exit(code)

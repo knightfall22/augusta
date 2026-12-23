@@ -308,41 +308,45 @@ func (s *Scheduler) Start() error {
 }
 
 func (s *Scheduler) startElector() {
-	s.stateTransition()
 	s.Lock()
 	s.watcher = s.Elector.Run(s.ctx)
 	s.Unlock()
+	s.stateTransition()
 }
 
 func (s *Scheduler) stateTransition() {
 	s.wg.Go(func() {
 		for {
-			s.Lock()
+
 			select {
 			case <-s.ctx.Done():
+				s.Lock()
 				s.State = Dead
 				s.Unlock()
 				s.Logger.Info("Stopping scheduler")
 				return
 			case watch := <-s.watcher:
-				switch watch.Err {
-				case utils.ErrCannotAquireLock:
-					if s.State == Leader {
-						s.Logger.Info("Leader lost")
-						s.Dispatcher.Stop()
+				s.Lock()
+				{
+					switch watch.Err {
+					case utils.ErrCannotAquireLock:
+						if s.State == Leader {
+							s.Logger.Info("Leader lost")
+							s.Dispatcher.Stop()
+						}
+						s.State = Follower
+					case nil:
+						if s.State != Leader {
+							s.Logger.Info("Leader Acquired")
+							s.Dispatcher.Run(s.ctx)
+						}
+						s.State = Leader
+					default:
+						s.Logger.Errorf("error as occured %v", watch.Err)
+						s.Stop()
+						s.Unlock()
+						return
 					}
-					s.State = Follower
-				case nil:
-					if s.State != Leader {
-						s.Logger.Info("Leader Acquired")
-						s.Dispatcher.Run(s.ctx)
-					}
-					s.State = Leader
-				default:
-					s.Logger.Errorf("error as occured %v", watch.Err)
-					s.Stop()
-					s.Unlock()
-					return
 				}
 				s.Unlock()
 			}

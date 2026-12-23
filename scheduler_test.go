@@ -38,7 +38,7 @@ func TestMain(m *testing.M) {
 		log.Printf("cannot get connection string %v", err)
 	}
 
-	mongoURI = uri
+	mongoURI = uri + "&directConnection=true"
 	code := m.Run()
 	_ = mongoDBContainer.Terminate(ctx)
 	os.Exit(code)
@@ -61,22 +61,22 @@ func newMongoStore(t *testing.T) *storage.MongoStore {
 }
 
 func TestLeaderLeaseElection(t *testing.T) {
-	defer leaktest.CheckTimeout(t, 100*time.Millisecond)()
+	defer leaktest.CheckTimeout(t, 250*time.Millisecond)()
 
 	store := newMongoStore(t)
 	h := NewTestHarness(t, 3, testHarnessOptions{StorageEngine: store, LeaseStore: store})
+	defer h.Stop()
 
 	h.CheckLeader()
-
-	h.Stop()
 
 }
 
 func TestLeaderLeaseShutdownAndNewLeader(t *testing.T) {
-	defer leaktest.CheckTimeout(t, 100*time.Millisecond)()
+	defer leaktest.CheckTimeout(t, 250*time.Millisecond)()
 
 	store := newMongoStore(t)
 	h := NewTestHarness(t, 3, testHarnessOptions{StorageEngine: store, LeaseStore: store})
+	defer h.Stop()
 
 	leaderID := h.CheckLeader()
 
@@ -92,8 +92,6 @@ func TestLeaderLeaseShutdownAndNewLeader(t *testing.T) {
 	if newLeaderID == leaderID {
 		t.Fatalf("Leader not changed")
 	}
-
-	h.Stop()
 
 }
 

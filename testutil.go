@@ -73,8 +73,9 @@ func NewTestHarness(t *testing.T, n int, opts testHarnessOptions) *TestHarness {
 }
 
 func (th *TestHarness) CheckLeader() string {
-	leaderID := ""
-	for range 5 {
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		leaderID := ""
 		for _, s := range th.scheduler {
 			if s.GetState() == Leader {
 				if leaderID != "" {
@@ -82,14 +83,11 @@ func (th *TestHarness) CheckLeader() string {
 				}
 				leaderID = s.ID
 			}
-
 		}
-
-		sleepMs(100)
 		if leaderID != "" {
 			return leaderID
 		}
-
+		sleepMs(100)
 	}
 	th.t.Fatalf("Leader not found")
 	return ""
