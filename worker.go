@@ -291,7 +291,8 @@ func (w *Worker) workerHeartbeat() error {
 				if err := w.stream.Send(&pb.ClientMessage{
 					Payload: &pb.ClientMessage_Register{
 						Register: &pb.RegisterWorker{
-							WorkerId: w.ID,
+							WorkerId:      w.ID,
+							SupportedTags: w.Tags,
 						},
 					},
 				}); err != nil {
